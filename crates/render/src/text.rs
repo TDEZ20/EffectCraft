@@ -592,6 +592,10 @@ pub struct PlacedGlyph {
     /// Where the pivot sits in the unanimated layout (layer space): `m · (p − rest)` carries a
     /// point of the static layout to where the animation puts this character.
     pub rest: [f64; 2],
+    /// How far (layer space, before the character's own animation) the pivot moves for 100% of
+    /// More Options ▸ Grouping Alignment, on each axis: the character's or group's width, and
+    /// the font size.
+    pub align_span: [f64; 2],
 }
 
 impl PlacedGlyph {
@@ -937,9 +941,11 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
         if outline.elements().is_empty() {
             continue;
         }
-        let pivot = match extents.get(&group_key(g)) {
-            Some(e) if grouping != 0 => [(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size],
-            _ => [o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size],
+        let (pivot, align_span) = match extents.get(&group_key(g)) {
+            Some(e) if grouping != 0 => {
+                ([(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size], [e[2] - e[0], size])
+            }
+            _ => ([o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size], [adv, size]),
         };
         // Outline relative to the pivot.
         let local = kurbo::Affine::translate((o[0] - pivot[0], o[1] - pivot[1])) * outline;
@@ -978,6 +984,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             apply_fill: st.apply_fill,
             char_index: g.char_index,
             rest,
+            align_span,
         });
     }
     Some(TextGeom { doc, glyphs, fill_stroke, blend })
