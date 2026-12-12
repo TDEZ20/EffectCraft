@@ -32,6 +32,8 @@ pub enum PanelKind {
     Wiggler,
     Smoother,
     MotionSketch,
+    /// Window ▸ Ease Curves (our own panel).
+    EaseCurves,
     Paint,
     Brushes,
     RenderQueue,
@@ -58,7 +60,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 34] = [
+    pub const ALL: [PanelKind; 35] = [
         PanelKind::Project,
         PanelKind::EffectControls,
         PanelKind::Composition,
@@ -76,6 +78,7 @@ impl PanelKind {
         PanelKind::Wiggler,
         PanelKind::Smoother,
         PanelKind::MotionSketch,
+        PanelKind::EaseCurves,
         PanelKind::Paint,
         PanelKind::Brushes,
         PanelKind::RenderQueue,
@@ -113,6 +116,7 @@ impl PanelKind {
             PanelKind::Wiggler => "Wiggler",
             PanelKind::Smoother => "Smoother",
             PanelKind::MotionSketch => "Motion Sketch",
+            PanelKind::EaseCurves => "Ease Curves",
             PanelKind::Paint => "Paint",
             PanelKind::Brushes => "Brushes",
             PanelKind::RenderQueue => "Render Queue",
