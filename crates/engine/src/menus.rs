@@ -1268,6 +1268,7 @@ Window
   Brushes | window.panel {"panel":"brushes"} | Cmd+9
   Character | window.panel {"panel":"character"} | Cmd+6
   Content-Aware Fill | window.panel {"panel":"contentAwareFill"}
+  Ease Curves | window.panel {"panel":"easeCurves"}
   Effects & Presets | window.panel {"panel":"effectsPresets"} | Cmd+5
   Essential Graphics | window.panel {"panel":"essentialGraphics"}
   Info | window.panel {"panel":"info"} | Cmd+2

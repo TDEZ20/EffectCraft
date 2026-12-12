@@ -368,6 +368,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                             Wiggler,
                             Smoother,
                             MotionSketch,
+                            EaseCurves,
                             Paint,
                             Brushes,
                             Markers,
