@@ -57,7 +57,7 @@ codesign --force --sign - --timestamp=none --entitlements packaging/macos/entitl
 osascript -e 'tell application "EffectCraft" to quit' >/dev/null 2>&1 || true
 if [[ -d "$APP_DEST" ]]; then
   say "Moving the old EffectCraft.app to the Trash"
-  osascript -e "tell application \"Finder\" to delete POSIX file \"$APP_DEST\"" >/dev/null
+  mv "$APP_DEST" "$HOME/.Trash/EffectCraft-old-$(date +%Y%m%d-%H%M%S).app"
 fi
 say "Installing to $APP_DEST"
 ditto "$APP" "$APP_DEST"
