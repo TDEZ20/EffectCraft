@@ -630,14 +630,14 @@ impl Default for EffectsView {
     }
 }
 
-/// A curve saved in the Ease Curves panel.
+/// A curve saved in the Ty's Curves panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedEaseCurve {
     pub name: String,
     pub curve: [f64; 4],
 }
 
-/// Ease Curves panel settings: the curve being edited, where it applies and the saved curves.
+/// Ty's Curves panel settings: the curve being edited, where it applies and the saved curves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EaseCurvesState {
@@ -886,7 +886,7 @@ pub struct UiState {
     /// Wiggler / Smoother / Motion Sketch settings.
     #[serde(default)]
     pub anim_tools: AnimToolsState,
-    /// Ease Curves panel settings.
+    /// Ty's Curves panel settings.
     #[serde(default)]
     pub ease_curves: EaseCurvesState,
     /// Composition Mini-Flowchart popup position (open when set).

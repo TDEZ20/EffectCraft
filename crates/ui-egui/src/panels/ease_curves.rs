@@ -1,4 +1,4 @@
-//! Ease Curves panel (Window menu): shape keyframe easing with one cubic Bézier curve.
+//! Ty's Curves panel (Window menu): shape keyframe easing with one cubic Bézier curve.
 //!
 //! Drag the two handles of the curve (or type / paste `cubic-bezier(x1, y1, x2, y2)` text), pick a
 //! built-in or saved curve, and apply it to the selected keyframes' incoming, outgoing or both
@@ -72,7 +72,7 @@ fn draw_curve(p: &egui::Painter, c: EaseCurve, to_screen: impl Fn([f64; 2]) -> P
 fn apply(app: &mut EffectcraftApp, curve: EaseCurve, live: bool) {
     if app.session.state.selected_keys.is_empty() {
         if !live {
-            app.ui.status = tr("Ease Curves: select keyframes first").into();
+            app.ui.status = tr("Ty's Curves: select keyframes first").into();
         }
         return;
     }
@@ -82,15 +82,17 @@ fn apply(app: &mut EffectcraftApp, curve: EaseCurve, live: bool) {
         params["merge"] = json!(LIVE_MERGE);
     }
     match app.session.execute("keys.applyEaseCurve", params) {
-        Ok(r) if !live => app.ui.status = format!("{}: {} {}", tr("Ease Curves"), r["sides"], tr("keyframe sides eased")),
+        Ok(r) if !live => app.ui.status = format!("{}: {} {}", tr("Ty's Curves"), r["sides"], tr("keyframe sides eased")),
         Ok(_) => {}
         Err(e) => app.ui.status = e.to_string(),
     }
 }
 
-/// Ease Curves panel.
+/// Ty's Curves panel.
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
+    // The panel's signature light-blue border (the theme's light accent, so it follows every theme).
+    ui.painter().with_clip_rect(rect).rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent_hover), egui::StrokeKind::Inside);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)));
     egui::ScrollArea::vertical().id_salt("ease-curves-scroll").show(&mut child, |ui| body(app, ui, &t));
 }
@@ -255,7 +257,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     st.editing = false;
                 }
             }
-            Ok(_) => app.ui.status = tr("Ease Curves: the selected keyframes have no eased segment").into(),
+            Ok(_) => app.ui.status = tr("Ty's Curves: the selected keyframes have no eased segment").into(),
             Err(e) => app.ui.status = e.to_string(),
         }
     }

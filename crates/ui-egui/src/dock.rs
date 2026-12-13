@@ -32,7 +32,7 @@ pub enum PanelKind {
     Wiggler,
     Smoother,
     MotionSketch,
-    /// Window ▸ Ease Curves (our own panel).
+    /// Window ▸ Ty's Curves (our own panel).
     EaseCurves,
     Paint,
     Brushes,
@@ -116,7 +116,7 @@ impl PanelKind {
             PanelKind::Wiggler => "Wiggler",
             PanelKind::Smoother => "Smoother",
             PanelKind::MotionSketch => "Motion Sketch",
-            PanelKind::EaseCurves => "Ease Curves",
+            PanelKind::EaseCurves => "Ty's Curves",
             PanelKind::Paint => "Paint",
             PanelKind::Brushes => "Brushes",
             PanelKind::RenderQueue => "Render Queue",
