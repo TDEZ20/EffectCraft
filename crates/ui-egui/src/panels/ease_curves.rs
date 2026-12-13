@@ -93,17 +93,57 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     // The panel's signature light-blue border (the theme's light accent, so it follows every theme).
     ui.painter().with_clip_rect(rect).rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent_hover), egui::StrokeKind::Inside);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)));
-    egui::ScrollArea::vertical().id_salt("ease-curves-scroll").show(&mut child, |ui| body(app, ui, &t));
+    let inner = rect.shrink(10.0);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+    egui::ScrollArea::vertical().id_salt("ease-curves-scroll").show(&mut child, |ui| body(app, ui, &t, inner.height()));
 }
 
-fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let mut st = app.ui.ease_curves.clone();
-    let mut changed = false;
+/// What the editor and its controls asked for this frame.
+#[derive(Default)]
+struct Flags {
+    changed: bool,
+    drag_end: bool,
+    apply_now: bool,
+    read_keys: bool,
+}
 
+/// Panel width from which the presets sit beside the editor instead of below it.
+const SIDE_BY_SIDE: f32 = 520.0;
+/// Height the editor's controls take below it (text, Apply To, buttons, status).
+const CONTROLS_H: f32 = 120.0;
+
+fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, height: f32) {
+    let mut st = app.ui.ease_curves.clone();
+    let mut f = Flags::default();
+    let total = ui.available_width();
+    if total >= SIDE_BY_SIDE {
+        // Wide: editor and controls on the left (as large as the height allows), presets fill the rest.
+        let left = (height - CONTROLS_H).clamp(220.0, total * 0.6);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(left, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(left);
+                editor(app, ui, t, &mut st, &mut f, left, (height - CONTROLS_H).clamp(160.0, left));
+            });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                f.changed |= presets(app, ui, t, &mut st);
+            });
+        });
+    } else {
+        // Narrow: stacked; the editor spans the width, as tall as it is wide up to most of the height.
+        let h = total.min((height * 0.55).max(160.0)).max(120.0);
+        editor(app, ui, t, &mut st, &mut f, total, h);
+        ui.add_space(8.0);
+        f.changed |= presets(app, ui, t, &mut st);
+    }
+    commit(app, st, &f);
+}
+
+/// The curve editor (`width` × `editor_h`), the cubic-bezier text and the apply controls.
+fn editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut crate::state::EaseCurvesState, f: &mut Flags, width: f32, editor_h: f32) {
     // ---- curve editor --------------------------------------------------------------------------
-    let side = (ui.available_width() - 4.0).clamp(120.0, 300.0);
-    let (frame, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    let (frame, _) = ui.allocate_exact_size(vec2(width, editor_h), Sense::hover());
     let p = ui.painter().with_clip_rect(frame);
     p.rect_filled(frame, 4.0, t.field_bg);
     p.rect_stroke(frame, 4.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
@@ -132,7 +172,6 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     p.line_segment([o, h1], Stroke::new(1.0, t.text_dim));
     p.line_segment([e, h2], Stroke::new(1.0, t.text_dim));
     draw_curve(&p, c, to_screen, Stroke::new(2.0, t.accent));
-    let mut drag_end = false;
     for (n, h) in [(0usize, h1), (1, h2)] {
         let hr = Rect::from_center_size(h, vec2(16.0, 16.0));
         let id = egui::Id::unique(("ease-curve-handle", n));
@@ -152,9 +191,9 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             let v = from_screen(pos);
             st.curve[n * 2] = v[0];
             st.curve[n * 2 + 1] = v[1];
-            changed = true;
+            f.changed = true;
         }
-        drag_end |= resp.drag_stopped();
+        f.drag_end |= resp.drag_stopped();
     }
     p.text(frame.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, tr("Progress"), Tokens::ui(10.0), t.text_faint);
     p.text(frame.right_bottom() - vec2(6.0, 4.0), Align2::RIGHT_BOTTOM, tr("Time"), Tokens::ui(10.0), t.text_faint);
@@ -166,14 +205,15 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         st.text = css.clone();
     }
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut st.text).desired_width((side - 60.0).max(80.0)).hint_text("cubic-bezier(x1, y1, x2, y2)"));
+        let r =
+            ui.add(egui::TextEdit::singleline(&mut st.text).desired_width((ui.available_width() - 56.0).max(80.0)).hint_text("cubic-bezier(x1, y1, x2, y2)"));
         app.auto.add("easeCurves.text", r.rect, "cubic-bezier");
         st.editing = r.has_focus();
         if r.changed()
             && let Some(cv) = parse_curve(&st.text)
         {
             st.curve = cv;
-            changed = true;
+            f.changed = true;
         }
         let b = ui.button(tr("Copy"));
         app.auto.add("easeCurves.copy", b.rect, "Copy");
@@ -195,16 +235,14 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         }
     });
-    let mut apply_now = false;
-    let mut read_keys = false;
     ui.horizontal(|ui| {
         let has_keys = !app.session.state.selected_keys.is_empty();
         let a = ui.add_enabled(has_keys, egui::Button::new(egui::RichText::new(tr("Apply")).color(Color32::WHITE)).fill(t.accent));
         app.auto.add("easeCurves.apply", a.rect, "Apply");
-        apply_now = a.clicked();
+        f.apply_now = a.clicked();
         let r = ui.add_enabled(has_keys, egui::Button::new(tr("From Keys"))).on_hover_text(tr("Load the curve of the selected keyframes"));
         app.auto.add("easeCurves.read", r.rect, "From Keys");
-        read_keys = r.clicked();
+        f.read_keys = r.clicked();
         let l = ui.checkbox(&mut st.live, tr("Live")).on_hover_text(tr("Apply every change to the selected keyframes as you make it"));
         app.auto.add("easeCurves.live", l.rect, "Live");
     });
@@ -214,14 +252,17 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             .size(11.0)
             .color(t.text_faint),
     );
+}
 
+/// Saved and built-in curves; returns whether one was picked.
+fn presets(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut crate::state::EaseCurvesState) -> bool {
     // ---- presets -------------------------------------------------------------------------------
-    ui.add_space(8.0);
+    let width = ui.available_width();
     let mut picked: Option<EaseCurve> = None;
     let mut delete: Option<usize> = None;
     ui.label(egui::RichText::new(tr("Saved")).strong().color(t.text_dim));
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut st.new_name).desired_width((side - 70.0).max(80.0)).hint_text(tr("Name")));
+        let r = ui.add(egui::TextEdit::singleline(&mut st.new_name).desired_width((width - 56.0).max(80.0)).hint_text(tr("Name")));
         app.auto.add("easeCurves.name", r.rect, "Name");
         let b = ui.add_enabled(!st.new_name.trim().is_empty(), egui::Button::new(tr("Save")));
         app.auto.add("easeCurves.save", b.rect, "Save");
@@ -232,7 +273,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             st.new_name.clear();
         }
     });
-    preset_grid(ui, t, side, st.saved.iter().map(|s| (s.name.as_str(), s.curve)), true, &mut picked, &mut delete);
+    preset_grid(ui, t, width, st.saved.iter().map(|s| (s.name.as_str(), s.curve)), true, &mut picked, &mut delete);
     if let Some(i) = delete
         && i < st.saved.len()
     {
@@ -241,15 +282,18 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("Built-in")).strong().color(t.text_dim));
     let mut unused = None;
-    preset_grid(ui, t, side, BUILT_IN.iter().map(|(n, c)| (*n, *c)), false, &mut picked, &mut unused);
+    preset_grid(ui, t, width, BUILT_IN.iter().map(|(n, c)| (*n, *c)), false, &mut picked, &mut unused);
     if let Some(cv) = picked {
         st.curve = cv;
         st.editing = false;
-        changed = true;
+        return true;
     }
+    false
+}
 
+fn commit(app: &mut EffectcraftApp, mut st: crate::state::EaseCurvesState, f: &Flags) {
     // ---- commit --------------------------------------------------------------------------------
-    if read_keys {
+    if f.read_keys {
         match app.session.execute("keys.easeCurve", json!({})) {
             Ok(v) if !v.is_null() => {
                 if let Some(cv) = v["curve"].as_array().and_then(|a| parse_curve(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))) {
@@ -264,9 +308,9 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let curve = st.curve;
     let live = st.live;
     app.ui.ease_curves = st;
-    if apply_now {
+    if f.apply_now {
         apply(app, curve, false);
-    } else if live && (changed || drag_end) {
+    } else if live && (f.changed || f.drag_end) {
         apply(app, curve, true);
     }
 }
@@ -282,8 +326,10 @@ fn preset_grid<'a>(
     picked: &mut Option<EaseCurve>,
     delete: &mut Option<usize>,
 ) {
-    let tile = vec2(66.0, 62.0);
-    let cols = ((width / (tile.x + 4.0)).floor() as usize).max(1);
+    // As many columns as fit tiles at least 66 points wide; the tiles then stretch to fill the row.
+    let gap = ui.spacing().item_spacing.x;
+    let cols = (((width + gap) / (66.0 + gap)).floor() as usize).max(1);
+    let tile = vec2(((width - gap * (cols - 1) as f32) / cols as f32).max(40.0), 62.0);
     let items: Vec<(&str, EaseCurve)> = items.collect();
     if items.is_empty() {
         ui.label(egui::RichText::new(tr("Save the current curve to keep it here")).size(11.0).color(t.text_faint));
