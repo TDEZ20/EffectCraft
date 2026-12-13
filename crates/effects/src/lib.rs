@@ -70,6 +70,7 @@ mod textfx;
 mod time_fx;
 mod transition;
 mod transition2;
+mod tys;
 pub mod util;
 mod utility;
 mod utility2;
@@ -743,6 +744,7 @@ pub fn registry() -> &'static [EffectSpec] {
     R.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(misc::specs());
+        v.extend(tys::specs());
         v.extend(color_fx::specs());
         v.extend(generate::specs());
         v.extend(distort::specs());
@@ -1236,6 +1238,8 @@ pub const READS_COMP_SCENE: &[&str] = &[
 /// parameters). The renderer's layer cache folds the layer time into the key for these.
 /// The `time_dependence_is_declared` test checks the list against every registered effect.
 pub const TIME_DEPENDENT: &[&str] = &[
+    // Ty's Shake moves with time.
+    "ec.tys.shake",
     "ec.distort.wavewarp",
     // Paint Beads' beads wobble with time.
     "ec.generate.ccgluegun",
