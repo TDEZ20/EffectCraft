@@ -630,6 +630,23 @@ impl Default for EffectsView {
     }
 }
 
+/// Ty's Tools panel settings: which one-click buttons show, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickToolsState {
+    /// Button keys (see `panels::quick_tools`), in display order.
+    pub buttons: Vec<String>,
+    /// Edit mode (choosing buttons) is open.
+    #[serde(skip)]
+    pub editing: bool,
+}
+
+impl Default for QuickToolsState {
+    fn default() -> Self {
+        QuickToolsState { buttons: crate::panels::quick_tools::default_buttons(), editing: false }
+    }
+}
+
 /// A curve saved in the Ty's Curves panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedEaseCurve {
@@ -889,6 +906,9 @@ pub struct UiState {
     /// Ty's Curves panel settings.
     #[serde(default)]
     pub ease_curves: EaseCurvesState,
+    /// Ty's Tools panel settings.
+    #[serde(default)]
+    pub quick_tools: QuickToolsState,
     /// Composition Mini-Flowchart popup position (open when set).
     #[serde(default)]
     pub mini_flowchart: Option<[f32; 2]>,
@@ -958,6 +978,7 @@ impl Default for UiState {
             layer_pan: [0.0, 0.0],
             anim_tools: AnimToolsState::default(),
             ease_curves: EaseCurvesState::default(),
+            quick_tools: QuickToolsState::default(),
             mini_flowchart: None,
             mini_flow: Default::default(),
             flowchart: Default::default(),

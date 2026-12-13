@@ -1269,6 +1269,7 @@ Window
   Character | window.panel {"panel":"character"} | Cmd+6
   Content-Aware Fill | window.panel {"panel":"contentAwareFill"}
   Ty's Curves | window.panel {"panel":"easeCurves"}
+  Ty's Tools | window.panel {"panel":"quickTools"}
   Effects & Presets | window.panel {"panel":"effectsPresets"} | Cmd+5
   Essential Graphics | window.panel {"panel":"essentialGraphics"}
   Info | window.panel {"panel":"info"} | Cmd+2
