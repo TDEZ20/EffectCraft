@@ -594,8 +594,16 @@ pub fn extrusion_params(ctx: &EvalCtx, layer: &Layer) -> Option<model::extrude::
 /// rotation, scale in Z) carries over. A paint whose Front / Bevel / Side / Back are coloured
 /// (shape surface items, text animators) comes as one mesh per surface, in that order.
 pub fn extruded_meshes(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::ExtrudeParams) -> Vec<(Primitive, [f32; 4], Mat4)> {
-    // (paths, colour, mesh → layer, stacking level, surface colours)
-    let mut groups: Vec<(Vec<kurbo::BezPath>, [f32; 4], Mat4, usize, crate::shapes::SurfaceColors)> = vec![];
+    extruded_meshes_skinned(ctx, layer, p).into_iter().map(|(mesh, c, m, _)| (mesh, c, m)).collect()
+}
+
+/// [`extruded_meshes`], each with the gradient it wears (see
+/// [`crate::shapes::ExtrusionOutline`]): its uvs then place the mesh on that gradient by its
+/// layer-space x and y, so the front and back show the gradient as drawn and the sides carry
+/// the colours of their edge.
+pub fn extruded_meshes_skinned(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::ExtrudeParams) -> Vec<(Primitive, [f32; 4], Mat4, Option<Buf>)> {
+    // (paths, colour, mesh → layer, stacking level, surface colours, gradient)
+    let mut groups: Vec<ExtrusionGroup> = vec![];
     match layer.source {
         LayerSource::Text => {
             if let Some(tg) = crate::text::text_geom(ctx, layer) {
@@ -610,13 +618,13 @@ pub fn extruded_meshes(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::Extrude
                     let op = (g.xf.opacity / 100.0).clamp(0.0, 1.0) as f32;
                     if g.apply_fill && g.fill[3] * op > 0.0 {
                         let c = [g.fill[0], g.fill[1], g.fill[2], g.fill[3] * op];
-                        groups.push((vec![g.local.clone()], c, g.m, usize::from(!stroke_on_top), g.xf.surface_colors(c)));
+                        groups.push((vec![g.local.clone()], c, g.m, usize::from(!stroke_on_top), g.xf.surface_colors(c), None));
                     }
                     if g.stroke_width > 0.0 && g.stroke[3] * op > 0.0 {
                         let st = effectcraft_path::StrokeStyle { width: g.stroke_width, join: g.join, ..Default::default() };
                         if let Some(region) = crate::shapes::stroke_region(std::slice::from_ref(&g.local), &st) {
                             let c = [g.stroke[0], g.stroke[1], g.stroke[2], g.stroke[3] * op];
-                            groups.push((vec![region], c, g.m, usize::from(stroke_on_top), g.xf.surface_colors(c)));
+                            groups.push((vec![region], c, g.m, usize::from(stroke_on_top), g.xf.surface_colors(c), None));
                         }
                     }
                 }
@@ -624,32 +632,60 @@ pub fn extruded_meshes(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::Extrude
         }
         LayerSource::Shape => {
             if let Some(c) = layer.props.sub("contents") {
-                groups =
-                    crate::shapes::extrusion_outlines(ctx, layer, c).into_iter().enumerate().map(|(k, (ps, c, s))| (ps, c, Mat4::IDENTITY, k, s)).collect();
+                groups = crate::shapes::extrusion_outlines(ctx, layer, c)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, (ps, c, s, skin))| (ps, c, Mat4::IDENTITY, k, s, skin))
+                    .collect();
             }
         }
         _ => {}
     }
     let mut out = vec![];
-    for (paths, color, m, level, surfaces) in groups {
+    for (paths, color, m, level, surfaces, skin) in groups {
         let cs: Vec<Vec<[f64; 2]>> = paths.iter().flat_map(|bp| contours(bp, 0.25)).collect();
         let outlines = model::extrude::group_contours(cs);
         if outlines.is_empty() {
             continue;
         }
         if surfaces.iter().all(Option::is_none) {
-            out.push((model::extrude::extrude_stacked(&outlines, p, level), color, m));
+            let mut mesh = model::extrude::extrude_stacked(&outlines, p, level);
+            if let Some(sk) = &skin {
+                skin_uvs(&mut mesh, sk);
+            }
+            out.push((mesh, color, m, skin));
             continue;
         }
-        for (mesh, s) in model::extrude::extrude_surfaces_stacked(&outlines, p, level).into_iter().zip(surfaces) {
+        for (mut mesh, s) in model::extrude::extrude_surfaces_stacked(&outlines, p, level).into_iter().zip(surfaces) {
             if mesh.indices.is_empty() {
                 continue;
             }
+            // A surface given its own colour wears that colour, not the gradient.
+            let sk = if s.is_none() { skin.clone() } else { None };
+            if let Some(sk) = &sk {
+                skin_uvs(&mut mesh, sk);
+            }
             let c = s.map_or(color, |s| [s[0], s[1], s[2], color[3]]);
-            out.push((mesh, c, m));
+            out.push((mesh, c, m, sk));
         }
     }
     out
+}
+
+/// One region to extrude: paths, colour, mesh → layer, stacking level, surface colours, gradient.
+type ExtrusionGroup = (Vec<kurbo::BezPath>, [f32; 4], Mat4, usize, crate::shapes::SurfaceColors, Option<Buf>);
+
+/// Sets each vertex's uv to where its layer-space x and y fall on the gradient `skin`.
+fn skin_uvs(mesh: &mut Primitive, skin: &Buf) {
+    let (w, h) = (f64::from(skin.img.width.max(1)), f64::from(skin.img.height.max(1)));
+    mesh.uvs = mesh
+        .positions
+        .iter()
+        .map(|q| {
+            let (x, y) = skin.to_px([f64::from(q[0]), f64::from(q[1])]);
+            [(x / w).clamp(0.0, 1.0) as f32, (y / h).clamp(0.0, 1.0) as f32]
+        })
+        .collect();
 }
 
 /// Adds an extruded layer to the Advanced 3D scene with its card material, opacity and world transform.
@@ -658,11 +694,14 @@ fn extruded_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, p: &model::extrude
     let opacity = (ctx.opacity(layer) as f32 * r.opacity_mul()).clamp(0.0, 1.0);
     let world = b.outer * ctx.world_matrix(layer);
     let lin = b.s.linear_io;
-    for (mesh, c, local) in extruded_meshes(&r.with_reads(ctx), layer, p) {
+    for (mesh, c, local, skin) in extruded_meshes_skinned(&r.with_reads(ctx), layer, p) {
         let l = |v: f32| if lin { v } else { srgb_to_linear(v) };
+        // A gradient paint wears its gradient as a texture over a white base.
+        let (tex_base, opaque) = skin.as_ref().map_or((base.tex_base, true), |sk| b.buf_texture(sk));
         let m = b.material(Material {
             base: [l(c[0]), l(c[1]), l(c[2]), c[3]],
-            alpha_mode: if c[3] < 0.999 { 2 } else { 0 },
+            tex_base,
+            alpha_mode: if c[3] < 0.999 || !opaque { 2 } else { 0 },
             opacity,
             double_sided: false,
             ..base

@@ -124,6 +124,21 @@ To use it:
 - For a subtle shake, try Amplitude 8, Frequency 2, Smoothness 70.
 - To ramp the shake in or out, keyframe **Amplitude** (0, then 30, then 0).
 
+## Camera tools in every view (3D)
+
+*Like:* After Effects, where Orbit, Pan and Dolly work in whichever view you drag in.
+
+- Set **View Layout** to 2 or 4 views.
+- Pick any camera tool (Orbit, Pan, Dolly) and drag in **any** view:
+  - **Custom View 1/2/3** or **Front/Top/Left/...**: moves that view only (nothing is keyframed).
+  - **Active Camera**: moves the actual camera layer (undoable).
+
+## Gradients on extruded shapes (3D)
+
+- Shape layers keep their **Gradient Fill / Gradient Stroke** when extruded (Geometry Options ▸ Extrusion Depth).
+- The front and back show the gradient as drawn; the sides carry the colour of their edge.
+- A surface given its own colour (Front/Side/Bevel/Back colour items) still uses that colour.
+
 ## `install-on-mac.sh`
 
 Builds and installs EffectCraft as `/Applications/EffectCraft.app`. The old app goes to the Trash.

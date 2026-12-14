@@ -1756,3 +1756,42 @@ fn environment_shadows_match_the_after_effects_look() {
         assert!(w >= 3.5, "{name}: the edge ramps over {w} px (After Effects' env shadows are soft)");
     }
 }
+
+#[test]
+fn extruded_shape_keeps_its_gradient_fill() {
+    let (mut p, cid) = project(200, 100);
+    add(&mut p, cid, LayerSource::Shape, |l| {
+        l.switches.three_d = true;
+        let mut next = 10_000u64;
+        let ids = &mut build::Ids(&mut next);
+        // A red-to-blue gradient across a square, left to right.
+        let rect = build::shape_rect(ids, [80.0, 80.0], [0.0, 0.0], 0.0);
+        let grad = effectcraft_keyframe::Gradient { colors: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+        let fill = build::shape_gradient_fill(ids, false, [-40.0, 0.0], [40.0, 0.0], grad);
+        let group = build::shape_group(ids, "Group 1", vec![rect, fill]);
+        l.props.sub_mut("contents").unwrap().children.push(group.into());
+        l.props.children.push(build::extrusion_geometry_options(ids).into());
+        set(l, "geometryOptions/extrusionDepth", Value::Scalar(20.0));
+        set(l, "transform/position", Value::Vec3([100.0, 50.0, 0.0]));
+    });
+    let ctx = crate::EvalCtx {
+        project: &p,
+        comp_id: cid,
+        comp: p.comp(cid).unwrap(),
+        time: Tick::ZERO,
+        expr: None,
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let l = &ctx.comp.layers[0];
+    let params = scene::extrusion_params(&ctx, l).unwrap();
+    let meshes = scene::extruded_meshes_skinned(&ctx, l, &params);
+    assert!(!meshes.is_empty() && meshes.iter().all(|m| m.3.is_some()), "every surface wears the gradient");
+    // The rendered face runs from red on the left to blue on the right.
+    let img = render(&p, cid);
+    let px = |x: usize| img.data[50 * 200 + x];
+    let (left, right) = (px(70), px(130));
+    assert!(left[0] > left[2] && right[2] > right[0], "left {left:?}, right {right:?}");
+}
