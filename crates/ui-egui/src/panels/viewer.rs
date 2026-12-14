@@ -69,6 +69,10 @@ fn map_id() -> egui::Id {
 /// the viewer opens its context menu there on the next pass.
 /// How near (screen points) a press must land to a text character's pivot X to drag it.
 const CHAR_PIVOT_REACH: f32 = 6.0;
+/// Half the size of a character pivot's X mark on screen: at least this, to stay visible...
+const CHAR_PIVOT_MIN: f32 = 2.0;
+/// ...and at most this, so it never covers much of large text.
+const CHAR_PIVOT_MAX: f32 = 3.5;
 
 pub(crate) const FORWARDED_SECONDARY: &str = "viewer-forwarded-secondary";
 
@@ -658,14 +662,15 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             // Text: a small X where each character turns (Anchor Point Grouping / Grouping
             // Alignment), so per-character rotation and scale have a visible pivot.
             if l.props.sub("text").is_some() {
-                let pivots: Vec<[f64; 2]> = char_pivots_in_comp(ectx, l).into_iter().map(|(p, _)| p).collect();
-                let r = 3.5;
-                for p in &pivots {
+                let marks = char_pivots_in_comp(ectx, l);
+                let pivots: Vec<[f64; 2]> = marks.iter().map(|(p, _)| *p).collect();
+                // Faint, and sized to the characters on screen (an eighth of a character's
+                // width), between a size that stays visible and one that never crowds big type.
+                let r = CHAR_PIVOT_MAX;
+                for (p, span) in &marks {
                     let s = map.to_screen(*p);
-                    for (a, b) in [(vec2(-r, -r), vec2(r, r)), (vec2(-r, r), vec2(r, -r))] {
-                        painter.line_segment([s + a, s + b], Stroke::new(3.0, Color32::from_black_alpha(160)));
-                        painter.line_segment([s + a, s + b], Stroke::new(1.0, Color32::WHITE));
-                    }
+                    let r = (span[0] as f32 * map.zoom * 0.125).clamp(CHAR_PIVOT_MIN, CHAR_PIVOT_MAX);
+                    draw_pivot_x(&painter, s, r);
                 }
                 if let (Some(first), Some(last)) = (pivots.first(), pivots.last()) {
                     let (a, b) = (map.to_screen(*first), map.to_screen(*last));
@@ -1616,6 +1621,37 @@ struct CameraAt {
     cursor: [f64; 2],
     pivot: Option<[f64; 3]>,
     pane: Option<usize>,
+}
+
+/// A character pivot's X mark: one solid cross (no darker overlap where its arms meet) with a
+/// faint dark rim, so it reads on light and dark type alike. `r` is half its size.
+fn draw_pivot_x(painter: &egui::Painter, c: Pos2, r: f32) {
+    let h = (r * 0.24).max(0.6);
+    // The plus outline, turned 45° into an X.
+    let plus = [(h, r), (h, h), (r, h), (r, -h), (h, -h), (h, -r), (-h, -r), (-h, -h), (-r, -h), (-r, h), (-h, h), (-h, r)];
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let turn = |(x, y): (f32, f32)| c + vec2((x - y) * k, (x + y) * k);
+    let outline: Vec<Pos2> = plus.iter().copied().map(turn).collect();
+    let fill = Color32::from_white_alpha(150);
+    let mut mesh = egui::Mesh::default();
+    // The centre square and four arms, as quads that do not overlap.
+    let quads = [
+        [(h, h), (h, -h), (-h, -h), (-h, h)],
+        [(-h, h), (h, h), (h, r), (-h, r)],
+        [(h, h), (r, h), (r, -h), (h, -h)],
+        [(h, -h), (h, -r), (-h, -r), (-h, -h)],
+        [(-h, -h), (-r, -h), (-r, h), (-h, h)],
+    ];
+    for q in quads {
+        let i = mesh.vertices.len() as u32;
+        for p in q {
+            mesh.colored_vertex(turn(p), fill);
+        }
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
+    }
+    painter.add(egui::Shape::closed_line(outline, Stroke::new(1.0, Color32::from_black_alpha(80))));
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
