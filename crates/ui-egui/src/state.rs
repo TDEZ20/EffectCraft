@@ -639,11 +639,16 @@ pub struct QuickToolsState {
     /// Edit mode (choosing buttons) is open.
     #[serde(skip)]
     pub editing: bool,
+    /// How many of the buttons added after the first release this list has been offered (see
+    /// `panels::quick_tools::ADDED`), so a saved list gains each new default button once. A list
+    /// saved before this field existed has been offered none.
+    #[serde(default)]
+    pub added_seen: usize,
 }
 
 impl Default for QuickToolsState {
     fn default() -> Self {
-        QuickToolsState { buttons: crate::panels::quick_tools::default_buttons(), editing: false }
+        QuickToolsState { buttons: crate::panels::quick_tools::default_buttons(), editing: false, added_seen: crate::panels::quick_tools::ADDED.len() }
     }
 }
 

@@ -62,7 +62,7 @@ right-click menu, and the Effects & Presets panel.
   - **Pre-Compose**: puts the selection in its own comp.
   - **Center** / **Center Anchor**: centres the layer, or its anchor point.
   - **Fit to Comp**: scales the layer to fit the comp.
-  - **Solid**, **Null**, **Shape**, **Adjustment**, **Camera**, **Text**: add a new layer of that kind.
+  - **Solid**, **Null**, **Shape**, **Adjustment**, **Camera**, **Light** (a point light), **Text**: add a new layer of that kind.
   - **Freeze Frame**: holds the frame at the playhead.
   - **Flip H** / **Flip V**: mirrors the layer horizontally or vertically.
   - **Mirror Copy**: duplicates the layer and flips the copy.

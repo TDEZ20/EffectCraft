@@ -46,6 +46,7 @@ const TOOLS: &[Tool] = &[
     Tool { key: "shape", label: "Shape", hint: "New empty shape layer", act: Act::Run(&[("layer.newShape", "")]) },
     Tool { key: "adjustment", label: "Adjustment", hint: "New adjustment layer", act: Act::Run(&[("layer.newAdjustment", "")]) },
     Tool { key: "camera", label: "Camera", hint: "New camera", act: Act::Run(&[("layer.newCamera", "")]) },
+    Tool { key: "light", label: "Light", hint: "New point light", act: Act::Run(&[("layer.newLight", r#"{"kind":"Point"}"#)]) },
     Tool { key: "text", label: "Text", hint: "New text layer", act: Act::Run(&[("layer.newText", "")]) },
     Tool { key: "freeze", label: "Freeze Frame", hint: "Hold the selected layer on the current frame", act: Act::Run(&[("layer.freezeFrame", "")]) },
     Tool { key: "flipH", label: "Flip H", hint: "Flip the selected layers horizontally", act: Act::Run(&[("layer.transform", r#"{"op":"flipH"}"#)]) },
@@ -74,12 +75,42 @@ const TOOLS: &[Tool] = &[
     Tool { key: "quickSaveFrame", label: "Quick Save", hint: "Save the current frame as a PNG on the Desktop, no questions asked", act: Act::QuickSaveFrame },
 ];
 
+/// Default buttons added after the first release, oldest first, each with the button it goes
+/// after: a saved list gains each one once (see [`crate::state::QuickToolsState::added_seen`]).
+pub const ADDED: &[(&str, &str)] = &[("light", "camera")];
+
+/// Adds the default buttons a saved list has not been offered yet, after the button each follows.
+fn offer_added(st: &mut crate::state::QuickToolsState) {
+    for (key, after) in ADDED.iter().skip(st.added_seen) {
+        if !st.buttons.iter().any(|b| b == key) {
+            let at = st.buttons.iter().position(|b| b == after).map_or(st.buttons.len(), |i| i + 1);
+            st.buttons.insert(at, key.to_string());
+        }
+    }
+    st.added_seen = st.added_seen.max(ADDED.len());
+}
+
 /// Buttons shown before the user changes anything.
 pub fn default_buttons() -> Vec<String> {
-    ["precompose", "center", "centerAnchor", "solid", "null", "shape", "adjustment", "camera", "freeze", "mirrorCopy", "gaussian", "lensBlur", "quickSaveFrame"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+    [
+        "precompose",
+        "center",
+        "centerAnchor",
+        "solid",
+        "null",
+        "shape",
+        "adjustment",
+        "camera",
+        "light",
+        "freeze",
+        "mirrorCopy",
+        "gaussian",
+        "lensBlur",
+        "quickSaveFrame",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 fn params(text: &str) -> Value {
@@ -140,6 +171,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut st = app.ui.quick_tools.clone();
+    offer_added(&mut st);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr("One-click actions")).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -250,5 +282,21 @@ fn edit_list(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut c
     ui.add_space(6.0);
     if ui.button(tr("Reset to Defaults")).clicked() {
         st.buttons = default_buttons();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_list_gains_new_default_buttons_once() {
+        let mut st: crate::state::QuickToolsState = serde_json::from_str(r#"{"buttons":["solid","camera","freeze"]}"#).unwrap();
+        offer_added(&mut st);
+        assert_eq!(st.buttons, ["solid", "camera", "light", "freeze"]);
+        // Removed by the user, it stays removed.
+        st.buttons.retain(|b| b != "light");
+        offer_added(&mut st);
+        assert!(!st.buttons.iter().any(|b| b == "light"));
     }
 }
