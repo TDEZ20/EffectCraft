@@ -594,14 +594,27 @@ pub fn extrusion_params(ctx: &EvalCtx, layer: &Layer) -> Option<model::extrude::
 /// rotation, scale in Z) carries over. A paint whose Front / Bevel / Side / Back are coloured
 /// (shape surface items, text animators) comes as one mesh per surface, in that order.
 pub fn extruded_meshes(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::ExtrudeParams) -> Vec<(Primitive, [f32; 4], Mat4)> {
-    extruded_meshes_skinned(ctx, layer, p).into_iter().map(|(mesh, c, m, _)| (mesh, c, m)).collect()
+    extruded_meshes_skinned(ctx, layer, p).into_iter().map(|e| (e.mesh, e.color, e.local)).collect()
 }
 
-/// [`extruded_meshes`], each with the gradient it wears (see
-/// [`crate::shapes::ExtrusionOutline`]): its uvs then place the mesh on that gradient by its
-/// layer-space x and y, so the front and back show the gradient as drawn and the sides carry
-/// the colours of their edge.
-pub fn extruded_meshes_skinned(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::ExtrudeParams) -> Vec<(Primitive, [f32; 4], Mat4, Option<Buf>)> {
+/// One mesh of an extruded layer.
+pub struct ExtrudedMesh {
+    pub mesh: Primitive,
+    /// Straight colour (white at the paint's opacity under a gradient).
+    pub color: [f32; 4],
+    /// Mesh space → layer space.
+    pub local: Mat4,
+    /// The gradient the mesh wears (see [`crate::shapes::ExtrusionOutline`]): its uvs place it
+    /// on the gradient by its layer-space x and y.
+    pub skin: Option<Buf>,
+    /// The surface has its own colour (a Front / Bevel / Side / Back item), which wins over any
+    /// gradient, effect or layer style.
+    pub own_color: bool,
+}
+
+/// [`extruded_meshes`] with each mesh's gradient: the front and back show the gradient as drawn
+/// and the sides carry the colours of their edge.
+pub fn extruded_meshes_skinned(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::ExtrudeParams) -> Vec<ExtrudedMesh> {
     // (paths, colour, mesh → layer, stacking level, surface colours, gradient)
     let mut groups: Vec<ExtrusionGroup> = vec![];
     match layer.source {
@@ -651,9 +664,9 @@ pub fn extruded_meshes_skinned(ctx: &EvalCtx, layer: &Layer, p: &model::extrude:
         if surfaces.iter().all(Option::is_none) {
             let mut mesh = model::extrude::extrude_stacked(&outlines, p, level);
             if let Some(sk) = &skin {
-                skin_uvs(&mut mesh, sk);
+                skin_uvs(&mut mesh, sk, m);
             }
-            out.push((mesh, color, m, skin));
+            out.push(ExtrudedMesh { mesh, color, local: m, skin, own_color: false });
             continue;
         }
         for (mut mesh, s) in model::extrude::extrude_surfaces_stacked(&outlines, p, level).into_iter().zip(surfaces) {
@@ -663,10 +676,10 @@ pub fn extruded_meshes_skinned(ctx: &EvalCtx, layer: &Layer, p: &model::extrude:
             // A surface given its own colour wears that colour, not the gradient.
             let sk = if s.is_none() { skin.clone() } else { None };
             if let Some(sk) = &sk {
-                skin_uvs(&mut mesh, sk);
+                skin_uvs(&mut mesh, sk, m);
             }
             let c = s.map_or(color, |s| [s[0], s[1], s[2], color[3]]);
-            out.push((mesh, c, m, sk));
+            out.push(ExtrudedMesh { mesh, color: c, local: m, skin: sk, own_color: s.is_some() });
         }
     }
     out
@@ -675,14 +688,49 @@ pub fn extruded_meshes_skinned(ctx: &EvalCtx, layer: &Layer, p: &model::extrude:
 /// One region to extrude: paths, colour, mesh → layer, stacking level, surface colours, gradient.
 type ExtrusionGroup = (Vec<kurbo::BezPath>, [f32; 4], Mat4, usize, crate::shapes::SurfaceColors, Option<Buf>);
 
-/// Sets each vertex's uv to where its layer-space x and y fall on the gradient `skin`.
-fn skin_uvs(mesh: &mut Primitive, skin: &Buf) {
+/// The layer's look as an opaque texture: colours unpremultiplied and spread a few pixels past
+/// the edges, so the sides of an extrusion (which sample right on the outline) take the edge's
+/// colour rather than its anti-aliased fade.
+fn opaque_look(look: &Buf) -> Buf {
+    let mut img = look.img.clone();
+    let (w, h) = (img.width as usize, img.height as usize);
+    for px in &mut img.data {
+        if px[3] > 1e-4 {
+            *px = [px[0] / px[3], px[1] / px[3], px[2] / px[3], 1.0];
+        } else {
+            *px = [0.0; 4];
+        }
+    }
+    for _ in 0..4 {
+        let prev = img.data.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if prev[y * w + x][3] > 0.0 {
+                    continue;
+                }
+                let near = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+                if let Some(&(nx, ny)) = near.iter().find(|&&(nx, ny)| nx < w && ny < h && prev[ny * w + nx][3] > 0.0) {
+                    img.data[y * w + x] = prev[ny * w + nx];
+                }
+            }
+        }
+    }
+    for px in &mut img.data {
+        px[3] = 1.0;
+    }
+    Buf { img, offset: look.offset, scale: look.scale }
+}
+
+/// Sets each vertex's uv to where its layer-space x and y (`local`: mesh → layer space) fall
+/// on `skin`.
+fn skin_uvs(mesh: &mut Primitive, skin: &Buf, local: Mat4) {
     let (w, h) = (f64::from(skin.img.width.max(1)), f64::from(skin.img.height.max(1)));
     mesh.uvs = mesh
         .positions
         .iter()
         .map(|q| {
-            let (x, y) = skin.to_px([f64::from(q[0]), f64::from(q[1])]);
+            let l = local.apply(vec3(f64::from(q[0]), f64::from(q[1]), f64::from(q[2])));
+            let (x, y) = skin.to_px([l.x, l.y]);
             [(x / w).clamp(0.0, 1.0) as f32, (y / h).clamp(0.0, 1.0) as f32]
         })
         .collect();
@@ -694,10 +742,26 @@ fn extruded_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, p: &model::extrude
     let opacity = (ctx.opacity(layer) as f32 * r.opacity_mul()).clamp(0.0, 1.0);
     let world = b.outer * ctx.world_matrix(layer);
     let lin = b.s.linear_io;
-    for (mesh, c, local, skin) in extruded_meshes_skinned(&r.with_reads(ctx), layer, p) {
+    // Effects and layer styles: the layer's flat 2D look, wrapped onto the extrusion like a
+    // gradient (After Effects drops them from extruded layers).
+    let has_fx = layer.effects().into_iter().flat_map(|fx| fx.groups()).any(|g| g.enabled) || crate::styles::active(ctx, layer);
+    let look = if has_fx { r.blend_layer_buf(ctx, layer).map(|l| opaque_look(&l)) } else { None };
+    let look_tex = look.as_ref().map(|l| b.buf_texture(l).0);
+    for e in extruded_meshes_skinned(&r.with_reads(ctx), layer, p) {
+        let ExtrudedMesh { mut mesh, mut color, local, skin, own_color } = e;
+        // A gradient paint wears its gradient as a texture over a white base; effects and
+        // layer styles wear the layer's look the same way.
+        let (tex_base, opaque) = match (look.as_ref().zip(look_tex).filter(|_| !own_color), &skin) {
+            (Some((lk, tex)), _) => {
+                skin_uvs(&mut mesh, lk, local);
+                color = [1.0, 1.0, 1.0, color[3]];
+                (tex, true)
+            }
+            (None, Some(sk)) => b.buf_texture(sk),
+            (None, None) => (base.tex_base, true),
+        };
+        let c = color;
         let l = |v: f32| if lin { v } else { srgb_to_linear(v) };
-        // A gradient paint wears its gradient as a texture over a white base.
-        let (tex_base, opaque) = skin.as_ref().map_or((base.tex_base, true), |sk| b.buf_texture(sk));
         let m = b.material(Material {
             base: [l(c[0]), l(c[1]), l(c[2]), c[3]],
             tex_base,

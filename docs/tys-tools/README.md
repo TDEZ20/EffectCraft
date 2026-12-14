@@ -137,6 +137,7 @@ To use it:
 
 - Shape layers keep their **Gradient Fill / Gradient Stroke** when extruded (Geometry Options ▸ Extrusion Depth).
 - The front and back show the gradient as drawn; the sides carry the colour of their edge.
+- **Effects and layer styles** (Gradient Ramp, 4-Color Gradient, Gradient Overlay, and others) now show on extruded layers too: the front shows the layer's flat look, and the sides take the edge colours.
 - A surface given its own colour (Front/Side/Bevel/Back colour items) still uses that colour.
 
 ## `install-on-mac.sh`
