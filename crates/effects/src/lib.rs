@@ -820,9 +820,23 @@ pub fn all() -> Vec<&'static EffectSpec> {
     v
 }
 
-/// Effects & Presets categories: [`CATEGORIES`] then the plug-ins' own, alphabetically.
+/// A folder that collects Ty's own effects, which also stay in their usual category.
+pub const TYS_PRESETS: &str = "Ty's Presets";
+
+/// Every category an effect is listed under: its own, and [`TYS_PRESETS`] for Ty's effects.
+pub fn listed_categories(spec: &EffectSpec) -> Vec<&'static str> {
+    let mut v = vec![spec.category];
+    if spec.id.starts_with("ec.tys.") {
+        v.push(TYS_PRESETS);
+    }
+    v
+}
+
+/// Effects & Presets categories: [`CATEGORIES`], [`TYS_PRESETS`], then the plug-ins' own,
+/// alphabetically.
 pub fn categories() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = CATEGORIES.to_vec();
+    v.push(TYS_PRESETS);
     let mut extra: Vec<&'static str> = plugin::plugins().iter().map(|s| s.category).filter(|c| !CATEGORIES.contains(c)).collect();
     extra.sort_unstable();
     extra.dedup();

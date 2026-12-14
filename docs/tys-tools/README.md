@@ -9,9 +9,12 @@ plug-in it is meant to feel like.
 | Vertical number scrub | Every blue number field | AE's number scrubbing |
 | Ty's Curves | Window ▸ Ty's Curves | The *Flow* ease-curve plug-in |
 | Ty's Tools | Window ▸ Ty's Tools | The *Prime Tools* button panel |
-| Ty's Glow | Effect ▸ Stylize ▸ Ty's Glow | The *Deep Glow* plug-in |
-| Ty's Shake | Effect ▸ Distort ▸ Ty's Shake | Shake plug-ins such as *Shake Generator* |
+| Ty's Glow | Effect ▸ Stylize (also Ty's Presets) | The *Deep Glow* plug-in |
+| Ty's Shake | Effect ▸ Distort (also Ty's Presets) | Shake plug-ins such as *Shake Generator* |
 | `install-on-mac.sh` | Repo root | — |
+
+Ty's effects also live in their own **Ty's Presets** folder: in the Effect menu, the layer
+right-click menu, and the Effects & Presets panel.
 
 ---
 
@@ -56,7 +59,7 @@ plug-in it is meant to feel like.
 
 - Open **Window ▸ Ty's Tools**. Each button acts on the selected layer(s).
 - Buttons:
-  - **Precompose**: puts the selection in its own comp.
+  - **Pre-Compose**: puts the selection in its own comp.
   - **Center** / **Center Anchor**: centres the layer, or its anchor point.
   - **Fit to Comp**: scales the layer to fit the comp.
   - **Solid**, **Null**, **Shape**, **Adjustment**, **Camera**, **Text**: add a new layer of that kind.
@@ -65,7 +68,7 @@ plug-in it is meant to feel like.
   - **Mirror Copy**: duplicates the layer and flips the copy.
   - **Duplicate** / **Split**: copies the layer, or cuts it at the playhead.
   - **Gaussian Blur** / **Lens Blur**: adds that blur effect.
-  - **Save Frame**: saves a still image of the current frame, asking where.
+  - **Save Frame…**: saves a still image of the current frame, asking where.
   - **Quick Save**: saves a PNG straight to your Desktop as "Comp Name 1.png", "… 2.png", and so on.
 - Greyed-out buttons don't apply right now (for example, no layer is selected).
 - **Edit** mode: tick the buttons to show, use the arrows to reorder, then click **Done**. **Reset to Defaults** restores the original set.

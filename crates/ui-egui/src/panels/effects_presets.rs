@@ -630,6 +630,16 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
 /// (`effect.apply` or the preset's own command); applying an effect also records it as recently
 /// used and opens Effect Controls. Without a selected layer it only reports that in
 /// `app.ui.status`.
+/// Whether the effect belongs in the `cat` folder (its own category, or Ty's Presets).
+fn listed(e: &effectcraft_engine::effects::EffectSpec, cat: &str) -> bool {
+    effectcraft_engine::effects::listed_categories(e).contains(&cat)
+}
+
+/// An effect listed in two folders needs a second widget id in the second one.
+fn item_prefix(cat: &str) -> &'static str {
+    if cat == effectcraft_engine::effects::TYS_PRESETS { "effects.tysItem" } else { "effects.item" }
+}
+
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
@@ -773,9 +783,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     } else {
         let mut cats: Vec<&str> = effectcraft_engine::effects::categories();
-        cats.retain(|c| reg.iter().any(|e| e.category == *c));
+        cats.retain(|c| reg.iter().any(|e| listed(e, c)));
         for cat in cats {
-            let mut items: Vec<_> = reg.iter().filter(|e| e.category == cat && keep(e)).collect();
+            let mut items: Vec<_> = reg.iter().filter(|e| listed(e, cat) && keep(e)).collect();
             if items.is_empty() {
                 continue;
             }
@@ -787,8 +797,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             if !folder_row(app, ui, &lp, list, &mut y, &mut nav, cat, &crate::i18n::effects::category(cat), 1, 0.0, searching, None) {
                 continue;
             }
+            let prefix = item_prefix(cat);
             for e in items {
-                effect_row(app, ui, &lp, list, &mut y, &mut nav, e, 2, 0.0, &query, "effects.item", &mut apply);
+                effect_row(app, ui, &lp, list, &mut y, &mut nav, e, 2, 0.0, &query, prefix, &mut apply);
             }
         }
     }
