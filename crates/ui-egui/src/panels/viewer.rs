@@ -1609,9 +1609,20 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
+/// Where a camera tool's drag works: its press point (comp px), the point it works about once
+/// known, and the extra view of a multi-view layout it is in (1 to 3; `None` is the main view).
+#[derive(Clone, Copy)]
+struct CameraAt {
+    cursor: [f64; 2],
+    pivot: Option<[f64; 3]>,
+    pane: Option<usize>,
+}
+
 /// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
-/// known, the point it works about. Returns the point the first step found, for the drag to keep.
-fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+/// known, the point it works about. `pane` (1 to 3) is the extra view of a multi-view layout the
+/// drag is in; `None` is the main view. Returns the point the first step found, for the drag to keep.
+fn camera_drag(app: &mut EffectcraftApp, tool: Tool, at: CameraAt, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+    let CameraAt { cursor, pivot, pane } = at;
     let (id, mode) = tool.camera_command()?;
     if d == egui::Vec2::ZERO {
         return None;
@@ -1627,6 +1638,9 @@ fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Op
     params["cursor"] = json!(cursor);
     if let Some(pv) = pivot {
         params["point"] = json!(pv);
+    }
+    if let Some(pane) = pane {
+        params["pane"] = json!(pane);
     }
     match app.session.execute(id, params) {
         // Keep the point the first step found for the rest of the drag.
@@ -1785,7 +1799,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.session.execute("prop.set", json!({"layer": layer.0, "path": "text/moreOptions/groupingAlignment", "value": value, "merge": merge}));
             }
             Gesture::Camera { tool, cursor, pivot } => {
-                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
+                if let Some(found) = camera_drag(app, tool, CameraAt { cursor, pivot, pane: None }, resp.drag_delta(), zoom, merge) {
                     ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
                 }
             }
