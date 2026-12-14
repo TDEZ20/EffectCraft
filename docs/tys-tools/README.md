@@ -102,21 +102,26 @@ To use it:
 
 ## Ty's Shake (effect)
 
-*Like:* camera-shake plug-ins such as **Shake Generator** (also `wiggle()`, but without expressions).
+*Like:* camera-shake plug-ins such as Universe **Camera Shake** and Sapphire **S_Shake** (also `wiggle()`, but without expressions).
 
 - Select a layer (or an **adjustment layer** to shake everything below it).
 - Choose **Effect ▸ Distort ▸ Ty's Shake**. It moves on its own; no keyframes needed.
 - Controls:
   - **Amplitude**: how far it moves, in pixels.
   - **Frequency**: shakes per second. Low for handheld (2–6), high for impacts (15+).
+  - **Smoothness**: rounds off sharp moves. 0 is raw and twitchy; 50 is a gentle handheld feel; 100 is a slow, floaty drift.
+    It also makes the shake a little smaller, so raise Amplitude if you need more.
+  - **Rhythm**: 0 is fully random. Toward 100 the shake becomes a steady wave, like an engine rumble or a heartbeat.
   - **Rotation**: how much it tilts, in degrees.
   - **Zoom**: adds a small push in and out.
   - **Horizontal** / **Vertical**: turn shaking down on either axis (0 turns it off).
   - **Style**: **Smooth** for handheld drift, **Jagged** for hits and explosions.
   - **Detail**: adds faster, smaller jitter on top.
   - **Scale Up to Hide Edges**: zooms in so the layer's edges never show. Use about 110% on adjustment layers.
+  - **Mirror Edges**: fills the gaps at the edges with a mirror image instead, with no zoom needed.
   - **Motion Blur**: blurs the movement like a real camera shutter.
   - **Random Seed**: a different but repeatable shake.
+- For a subtle shake, try Amplitude 8, Frequency 2, Smoothness 70.
 - To ramp the shake in or out, keyframe **Amplitude** (0, then 30, then 0).
 
 ## `install-on-mac.sh`

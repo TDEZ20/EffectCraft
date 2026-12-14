@@ -41,15 +41,18 @@ pub fn specs() -> Vec<EffectSpec> {
             "Ty's Shake",
             "Distort",
             vec![
-                p("amplitude", "Amplitude", num(25.0), slider(0.0, 2000.0, 0.0, 200.0, 1)),
-                p("frequency", "Frequency", num(6.0), slider(0.0, 100.0, 0.0, 30.0, 2)),
-                p("rotation", "Rotation", num(2.0), slider(0.0, 180.0, 0.0, 20.0, 2)),
+                p("amplitude", "Amplitude", num(20.0), slider(0.0, 2000.0, 0.0, 200.0, 1)),
+                p("frequency", "Frequency", num(3.0), slider(0.0, 100.0, 0.0, 30.0, 2)),
+                p("smoothness", "Smoothness", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("rhythm", "Rhythm", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("rotation", "Rotation", num(1.0), slider(0.0, 180.0, 0.0, 20.0, 2)),
                 p("zoom", "Zoom", num(0.0), slider(0.0, 100.0, 0.0, 30.0, 2)),
                 p("horizontal", "Horizontal", num(100.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("vertical", "Vertical", num(100.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("style", "Style", Value::Enum(0), popup(&["Smooth (Handheld)", "Jagged (Impact)"])),
-                p("detail", "Detail", num(2.0), slider(1.0, 5.0, 1.0, 5.0, 0)),
+                p("detail", "Detail", num(1.0), slider(1.0, 5.0, 1.0, 5.0, 0)),
                 p("scaleUp", "Scale Up to Hide Edges", num(100.0), slider(100.0, 300.0, 100.0, 150.0, 1)),
+                p("mirrorEdges", "Mirror Edges", Value::Bool(false), ParamUi::Checkbox),
                 p("motionBlur", "Motion Blur", Value::Bool(true), ParamUi::Checkbox),
                 p("seed", "Random Seed", num(0.0), slider(0.0, 10000.0, 0.0, 100.0, 0)),
             ],
@@ -183,23 +186,51 @@ fn lattice(i: i64, ch: u32, seed: u32) -> f64 {
     (x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
 }
 
-/// 1D noise at `t` (in cycles): smooth (eased between random values) or jagged (straight lines,
-/// for impact-like jolts), summed over `octaves`, each twice as fast and half as strong.
+/// 1D noise at `t` (in cycles), in about -1..1, summed over `octaves`, each twice as fast and
+/// half as strong. Smooth is gradient noise: the motion's speed changes gradually, with no
+/// stop-and-go at each random point. Jagged draws straight lines between random points, for
+/// impact-like jolts.
 fn noise(t: f64, ch: u32, seed: u32, octaves: u32, jagged: bool) -> f64 {
     let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 1.0, 0.0);
     for o in 0..octaves.max(1) {
         let x = t * freq;
         let i = x.floor();
         let f = x - i;
-        let k = if jagged { f } else { f * f * (3.0 - 2.0 * f) };
         let a = lattice(i as i64, ch * 8 + o, seed);
         let b = lattice(i as i64 + 1, ch * 8 + o, seed);
-        sum += (a + (b - a) * k) * amp;
+        let v = if jagged {
+            a + (b - a) * f
+        } else {
+            // Quintic fade: speed and acceleration both stay continuous.
+            let k = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+            (a * f * (1.0 - k) + b * (f - 1.0) * k) * 2.0
+        };
+        sum += v * amp;
         norm += amp;
         amp *= 0.5;
         freq *= 2.0;
     }
     sum / norm
+}
+
+/// One shake channel at `tt` (cycles): random noise blended toward a steady wave by `rhythm`
+/// (0..1), then averaged over a window of `smooth` cycles (0..1) to round off sharp moves.
+fn channel(tt: f64, ch: u32, seed: u32, oct: u32, jagged: bool, rhythm: f64, smooth: f64) -> f64 {
+    let phase = lattice(0, 100 + ch, seed);
+    let raw = |t: f64| noise(t, ch, seed, oct, jagged) * (1.0 - rhythm) + (std::f64::consts::TAU * (t + phase)).sin() * rhythm;
+    if smooth <= 0.0 {
+        return raw(tt);
+    }
+    // A Gaussian-weighted average over ±1.5 sigma; sigma grows with Smoothness.
+    let sigma = smooth * 0.35;
+    let (mut sum, mut wsum) = (0.0, 0.0);
+    for k in -6..=6 {
+        let d = k as f64 / 4.0 * sigma;
+        let w = (-0.5 * (k as f64 / 4.0).powi(2)).exp();
+        sum += raw(tt + d) * w;
+        wsum += w;
+    }
+    sum / wsum
 }
 
 /// The shake at layer time `t`: offset (layer pixels), rotation (degrees), extra scale factor.
@@ -210,12 +241,25 @@ fn shake_at(ctx: &EffectCtx, t: f64) -> ([f64; 2], f64, f64) {
     let seed = (pr.f("seed").max(0.0) as u32) ^ ctx.seed;
     let jagged = pr.e("style") == 1;
     let oct = pr.f("detail").round().clamp(1.0, 5.0) as u32;
+    let rhythm = (pr.f("rhythm") / 100.0).clamp(0.0, 1.0);
+    let smooth = (pr.f("smoothness") / 100.0).clamp(0.0, 1.0);
     let tt = t * freq;
-    let dx = noise(tt, 0, seed, oct, jagged) * amp * pr.f("horizontal") / 100.0;
-    let dy = noise(tt, 1, seed, oct, jagged) * amp * pr.f("vertical") / 100.0;
-    let rot = noise(tt, 2, seed, oct, jagged) * pr.f("rotation");
-    let zoom = 1.0 + noise(tt, 3, seed, oct, jagged).abs() * pr.f("zoom") / 100.0;
+    let c = |ch| channel(tt, ch, seed, oct, jagged, rhythm, smooth);
+    let dx = c(0) * amp * pr.f("horizontal") / 100.0;
+    let dy = c(1) * amp * pr.f("vertical") / 100.0;
+    let rot = c(2) * pr.f("rotation");
+    let zoom = 1.0 + c(3).abs() * pr.f("zoom") / 100.0;
     ([dx, dy], rot, zoom)
+}
+
+/// Reflects `v` into `lo..hi`, so content past an edge repeats as its mirror image.
+fn mirror(v: f64, lo: f64, hi: f64) -> f64 {
+    let len = hi - lo;
+    if len <= 0.0 {
+        return v;
+    }
+    let m = (v - lo).rem_euclid(2.0 * len);
+    lo + if m > len { 2.0 * len - m } else { m }
 }
 
 fn tys_shake(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -247,6 +291,8 @@ fn tys_shake(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let src = b.img.clone();
     let w = src.width as usize;
     let edges = ctx.adjustment;
+    let mirrored = pr.b("mirrorEdges");
+    let (lo, hi) = (b.to_px([0.0, 0.0]), b.to_px(ctx.layer_size));
     let inv_n = 1.0 / maps.len() as f32;
     b.img.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
@@ -254,8 +300,12 @@ fn tys_shake(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let mut acc = [0.0f32; 4];
             for m in &maps {
                 let (rx, ry) = (px - m[4], py - m[5]);
-                let qx = centre.0 + m[0] * rx + m[1] * ry;
-                let qy = centre.1 + m[2] * rx + m[3] * ry;
+                let mut qx = centre.0 + m[0] * rx + m[1] * ry;
+                let mut qy = centre.1 + m[2] * rx + m[3] * ry;
+                if mirrored {
+                    qx = mirror(qx, lo.0 + 0.5, hi.0 - 0.5);
+                    qy = mirror(qy, lo.1 + 0.5, hi.1 - 0.5);
+                }
                 let s = if edges { src.sample_bilinear_clamped(qx, qy) } else { src.sample_bilinear(qx, qy) };
                 for c in 0..4 {
                     acc[c] += s[c];
@@ -278,6 +328,25 @@ mod tests {
         assert!((even[0] - even[5]).abs() < 1e-6, "0.5 weighs every doubling alike");
         let haze = octave_weights(6, 0.9, 0.0);
         assert!(haze[5] > haze[0], "a high falloff favours the wide octaves");
+    }
+
+    #[test]
+    fn smoothness_calms_the_shake() {
+        // The biggest frame-to-frame jump falls as Smoothness rises.
+        let jump = |smooth: f64| {
+            (0..400)
+                .map(|i| (channel((i + 1) as f64 * 0.1, 0, 3, 2, true, 0.0, smooth) - channel(i as f64 * 0.1, 0, 3, 2, true, 0.0, smooth)).abs())
+                .fold(0.0, f64::max)
+        };
+        assert!(jump(1.0) < jump(0.0) * 0.8, "{} vs {}", jump(1.0), jump(0.0));
+    }
+
+    #[test]
+    fn mirror_reflects_into_range() {
+        for v in [-7.3, -0.2, 3.0, 9.9, 25.4] {
+            let m = mirror(v, 0.0, 10.0);
+            assert!((0.0..=10.0).contains(&m), "{v} -> {m}");
+        }
     }
 
     #[test]
