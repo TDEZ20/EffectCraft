@@ -457,6 +457,9 @@ struct Work {
 /// Renders the effect's input frames for a worker, keeping the last few. With a browser job
 /// worker's GPU (deferred readbacks), [`FrameSource::prefetch`] renders the frames a step
 /// will read in passes beforehand; [`FrameSource::get`] renders on the CPU what it lacks.
+/// The memory [`FrameSource`] keeps its frames in.
+const FRAME_MEMORY: usize = 384 << 20;
+
 pub(crate) struct FrameSource<'a> {
     r: Renderer<'a>,
     accel: Option<&'a dyn effectcraft_render::Accelerator>,
@@ -514,7 +517,11 @@ impl<'a> FrameSource<'a> {
     }
 
     fn keep(&mut self, f: i64, img: Arc<Image>) {
-        while self.order.len() >= 8 {
+        // At most 8 frames and about 384 MB of them (three 4K frames), but always the two a
+        // propagation step reads.
+        let bytes = (img.data.len() * std::mem::size_of::<effectcraft_raster::Px>()).max(1);
+        let most = (FRAME_MEMORY / bytes).clamp(2, 8);
+        while self.order.len() >= most {
             if let Some(old) = self.order.pop_front() {
                 self.memo.remove(&old);
             }

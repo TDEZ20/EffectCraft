@@ -613,6 +613,14 @@ impl Chain {
                     if pimg.width != img.width || pimg.height != img.height {
                         return None;
                     }
+                    // A held frame (Posterize Time, a freeze, a still) carries the matte unchanged.
+                    if strokes.is_empty() && (Arc::ptr_eq(&pimg, &img) || pimg.data == img.data) {
+                        let seg = p.clone();
+                        keep(g, &seg)?;
+                        cur = Some(seg);
+                        prev_img = Some(img);
+                        continue;
+                    }
                     // A tracker is too slow to prompt on every frame (its pass is `track`); the classic flow carries the rest.
                     rb::propagate_with(&pimg, p, &img, &strokes, &self.opts, self.refine_radius, if self.has_tracker() { None } else { self.model.as_deref() })
                 }

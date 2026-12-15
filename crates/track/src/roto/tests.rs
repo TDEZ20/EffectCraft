@@ -140,6 +140,39 @@ fn coarse_to_fine_segments_large_frames() {
     assert!(j > 0.95, "IoU {j}");
 }
 
+/// A frame wider than the working-size cap (stretched 10.5× across, so it stays cheap).
+fn wide_frame(f: i64) -> (Image, Vec<u8>) {
+    const SX: f64 = 10.5;
+    let (small, _) = frame_at(center(f));
+    let w = (W as f64 * SX) as u32;
+    let img = effectcraft_raster::resample(&small, w, H);
+    let c = center(f);
+    let gt = (0..w * H).map(|i| ((((i % w) as f64 + 0.5) / SX - c[0]).hypot((i / w) as f64 + 0.5 - c[1]) <= R) as u8).collect();
+    (img, gt)
+}
+
+#[test]
+fn frames_over_the_size_cap_keep_their_grid_and_their_cut() {
+    let st: Vec<Stroke> = base_strokes(0)
+        .into_iter()
+        .map(|mut s| {
+            s.points.iter_mut().for_each(|p| p[0] *= 10.5);
+            s
+        })
+        .collect();
+    let refs: Vec<&Stroke> = st.iter().collect();
+    let opts = SegOpts::default();
+    let (img0, gt0) = wide_frame(0);
+    assert!(cap::factor(img0.width as usize, img0.height as usize, &opts) > 1);
+    let seg = segment_with(&img0, &refs, None, &opts, 0.0, None);
+    assert_eq!((seg.w, seg.h), (img0.width as usize, img0.height as usize));
+    assert!(iou(&seg.matte, &gt0) > 0.93, "IoU {}", iou(&seg.matte, &gt0));
+    let (img1, gt1) = wide_frame(1);
+    let next = propagate_with(&img0, &seg, &img1, &[], &opts, 0.0, None);
+    assert_eq!((next.w, next.h), (seg.w, seg.h));
+    assert!(iou(&next.matte, &gt1) > 0.9, "IoU {}", iou(&next.matte, &gt1));
+}
+
 #[test]
 fn propagation_follows_the_disk_for_20_frames() {
     let (img0, _) = frame_at(center(0));
