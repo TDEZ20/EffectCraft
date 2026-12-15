@@ -88,6 +88,9 @@ fn the_boundary_view_outlines_each_object_and_show_object_picks_one() {
     if let Some(path) = std::env::var_os("ROTO_OBJECTS_SNAPSHOT") {
         both.save(path).unwrap();
     }
+    // the corner badge says the whole span has been analyzed
+    let badge = h.state().auto.find("layerPanel.roto.status").map(|e| e.label.clone()).unwrap_or_default();
+    assert!(badge.contains("Analyzed frames"), "the badge reports the finished analysis: {badge:?}");
     // the bar offers to remove the current object's strokes, and says how many it has
     assert!(h.state().auto.find("layerPanel.roto.clearObject").is_some(), "the remove button is on screen");
     assert!(h.state().auto.find("layerPanel.roto.object").is_some_and(|e| e.label.contains("(1)")), "the object's stroke count is on the button");

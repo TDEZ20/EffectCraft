@@ -595,3 +595,87 @@ mod tests {
         assert_eq!(trust_color(f32::NAN, false), r);
     }
 }
+
+/// What the Layer panel's Roto Brush badge says (see [`status_badge`]).
+#[derive(Clone, Debug, PartialEq)]
+enum Badge {
+    /// A propagation or freeze job on this layer: percent, frames done, frames in all.
+    Working { freeze: bool, pc: u64, done: u64, total: u64 },
+    /// Strokes changed: a propagation is about to start.
+    Queued,
+    /// The outline of this frame is being worked out.
+    Outline,
+    /// Frames of the span with a matte, of all its frames, and the span's first and last frame.
+    Idle { done: usize, total: usize, first: i64, last: i64 },
+}
+
+/// The Roto Brush status in the top-right corner of the layer's picture in the Layer panel: a
+/// spinner and percentage while the matte is being worked out, else how much of the span has one,
+/// so it is clear whether the whole clip has been analyzed.
+pub fn status_badge(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egui::Painter, picture: Rect, layer: &Layer) {
+    let Some(g) = roto_group(layer) else { return };
+    let Some(cid) = app.session.active_comp_id() else { return };
+    let uid = g.uid;
+    let params = effectcraft_engine::effects::flatten_params(g, &mut |p| p.value.clone());
+    if fx::data(&params).strokes.is_empty() {
+        return;
+    }
+    let mine = app.session.roto_target().is_some_and(|(c, l, u, _)| c == cid && l == layer.id && u == uid);
+    let badge = match app.session.roto_progress() {
+        Some(pr) if mine && app.session.is_roto_running() => Badge::Working {
+            freeze: pr.task == Some(effectcraft_engine::roto::RotoTask::Freeze),
+            pc: (100 * pr.done).checked_div(pr.total).unwrap_or(0),
+            done: pr.done,
+            total: pr.total,
+        },
+        _ if app.session.roto_pending.contains(&(cid, layer.id, uid)) => Badge::Queued,
+        _ if overlay_busy(ctx) => Badge::Outline,
+        _ => {
+            // Which frames have a matte: looked up at most twice a second (it hashes every frame's chain).
+            let id = egui::Id::unique(("roto-badge-computed", layer.id.0, uid));
+            let now = ctx.input(|i| i.time);
+            let stale = ctx.data(|d| d.get_temp::<(f64, u64, Badge)>(id)).filter(|(at, rev, _)| now - at < 0.5 && *rev == app.session.revision);
+            match stale {
+                Some((_, _, b)) => b,
+                None => {
+                    let computed = app.session.roto_computed(cid, layer.id, uid);
+                    let (first, last) = (computed.keys().next().copied().unwrap_or(0), computed.keys().next_back().copied().unwrap_or(0));
+                    let b = Badge::Idle { done: computed.values().filter(|c| **c).count(), total: computed.len(), first, last };
+                    ctx.data_mut(|d| d.insert_temp(id, (now, app.session.revision, b.clone())));
+                    b
+                }
+            }
+        }
+    };
+    let t = app.tokens;
+    let (text, spin, colour) = match &badge {
+        Badge::Working { freeze: true, pc, .. } => (tr_args("Freezing… {}%", &[pc]), true, t.text),
+        Badge::Working { pc, done, total, .. } => (tr_args("Analyzing… {}% ({} of {} frames)", &[pc, done, total]), true, t.text),
+        Badge::Queued => (tr("Starting analysis…").to_string(), true, t.text),
+        Badge::Outline => (tr("Updating outline…").to_string(), true, t.text_dim),
+        Badge::Idle { total: 0, .. } => return,
+        Badge::Idle { done, total, first, last } if done == total => (tr_args("✓ Analyzed frames {}–{}", &[first, last]), false, t.text_dim),
+        Badge::Idle { done, total, .. } => (tr_args("{} of {} frames analyzed", &[done, total]), false, t.text_dim),
+    };
+    if spin {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let font = Tokens::ui(11.0);
+    let galley = painter.layout_no_wrap(text.clone(), font, colour);
+    let pad = 6.0;
+    let spin_w = if spin { 14.0 } else { 0.0 };
+    let size = vec2(galley.size().x + pad * 2.0 + spin_w, galley.size().y + pad * 1.4);
+    let anchor = picture.intersect(painter.clip_rect()).right_top() + vec2(-8.0, 8.0);
+    let r = Rect::from_min_size(pos2(anchor.x - size.x, anchor.y), size);
+    painter.rect_filled(r, 4.0, t.panel_bg.gamma_multiply(0.85));
+    painter.rect_stroke(r, 4.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
+    if spin {
+        // A turning arc.
+        let c = pos2(r.min.x + pad + 5.0, r.center().y);
+        let a0 = ctx.input(|i| i.time) as f32 * 6.0;
+        let pts: Vec<Pos2> = (0..=16).map(|k| a0 + k as f32 / 16.0 * 4.4).map(|a| c + vec2(a.cos(), a.sin()) * 5.0).collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, t.accent)));
+    }
+    painter.galley(pos2(r.min.x + pad + spin_w, r.min.y + pad * 0.7), galley, colour);
+    app.auto.add("layerPanel.roto.status", r, &text);
+}

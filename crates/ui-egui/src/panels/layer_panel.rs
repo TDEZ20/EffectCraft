@@ -421,6 +421,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if roto.is_some_and(|r| r == view) {
         super::roto_tool::draw_overlay(app, &ctx, &painter, &layer, scale, &to_screen);
+        super::roto_tool::status_badge(app, &ctx, &painter, frame, &layer);
     }
     painter.rect_stroke(frame, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
     app.auto.add("layerPanel.canvas", frame, &layer.name);
