@@ -387,14 +387,18 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let vr_right = bottom_bar(app, ui, &p, bar, &names, view, (zoom, fit));
 
-    let tc = super::timecode(&app.session, &comp, time);
-    p.text(pos2(bar.max.x - 10.0, bar.center().y), Align2::RIGHT_CENTER, tc, Tokens::mono(12.0), t.timecode);
     // Roto Brush: view / Freeze buttons and the segmentation span bar.
     if roto.is_some() {
         super::roto_tool::bar_buttons(app, ui, &p, bar, vr_right + 12.0, &layer);
         let sb = Rect::from_min_max(pos2(rect.min.x, canvas_bottom), pos2(rect.max.x, bar.min.y));
         super::roto_tool::span_bar(app, ui, &p, sb, &comp, &layer);
     }
+    // The timecode last, on its own backing, so a narrow panel's buttons never run under it.
+    let tc = super::timecode(&app.session, &comp, time);
+    let galley = p.layout_no_wrap(tc, Tokens::mono(12.0), t.timecode);
+    let tr_rect = Rect::from_min_max(pos2(bar.max.x - galley.size().x - 18.0, bar.min.y), bar.max);
+    p.rect_filled(tr_rect, 0.0, t.panel_bg);
+    p.galley(pos2(bar.max.x - 10.0 - galley.size().x, bar.center().y - galley.size().y / 2.0), galley, t.timecode);
 
     // Canvas.
     p.rect_filled(area, 0.0, t.pasteboard);

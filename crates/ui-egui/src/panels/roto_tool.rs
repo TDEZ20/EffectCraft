@@ -484,20 +484,66 @@ pub fn span_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
 }
 
 /// View-mode toggles and Freeze / Propagate buttons in the Layer panel's bottom bar, from `x`.
+/// The Roto Brush view: a menu (None, Alpha, Boundary, Overlay) in one slot of the bar.
+fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, at: Pos2) {
+    let t = app.tokens;
+    const VIEWS: [(&str, &str); 4] = [("none", "None"), ("alpha", "Alpha"), ("alphaBoundary", "Boundary"), ("alphaOverlay", "Overlay")];
+    let view = app.session.state.roto.view.clone();
+    let cur = VIEWS.iter().position(|(id, _)| *id == view).unwrap_or(0);
+    let r = Rect::from_min_size(at, vec2(132.0, 20.0));
+    let label = tr_args("Show: {}", &[&tr(VIEWS[cur].1)]);
+    let pop = egui::Id::unique("roto-view-pop");
+    if widgets::dropdown(ui, r, &label, &t, egui::Id::unique("roto-view")).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    app.auto.add("layerPanel.roto.view", r, &label);
+    let names: Vec<String> = VIEWS.iter().map(|(_, n)| tr(n).to_string()).collect();
+    if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &names, Some(cur)) {
+        let _ = app.session.execute("roto.options", json!({"view": VIEWS[i].0}));
+    }
+}
+
+/// The current object (strokes go to it) as a menu: the objects with strokes, the one being drawn, and a new one.
+fn object_menu(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    r: Rect,
+    objects: &[u32],
+    strokes: usize,
+    uid: effectcraft_engine::project::Uid,
+) {
+    let t = app.tokens;
+    let current = app.session.state.roto.object;
+    let mut all = objects.to_vec();
+    if !all.contains(&current) {
+        all.push(current);
+        all.sort_unstable();
+    }
+    let label = if strokes == 0 { tr_args("Object {}", &[&(current + 1)]) } else { tr_args("Object {} ({})", &[&(current + 1), &strokes]) };
+    let pop = egui::Id::unique(("roto-object-pop", uid));
+    if widgets::dropdown(ui, r, &format!("   {label}"), &t, egui::Id::unique(("roto-object", uid))).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    p.circle_filled(pos2(r.min.x + 9.0, r.center().y), 4.0, object_color(current, app.session.state.roto.boundary_color));
+    app.auto.add("layerPanel.roto.object", r, &label);
+    let mut names: Vec<String> = all.iter().map(|o| tr_args("Object {}", &[&(o + 1)]).to_string()).collect();
+    names.push("-".into());
+    names.push(tr("New Object").to_string());
+    let picked = all.iter().position(|o| *o == current);
+    let next = all.iter().copied().max().map_or(0, |m| m + 1);
+    // `popup_menu` counts the separator as an entry.
+    if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &names, picked) {
+        let o = all.get(i).copied().unwrap_or(next);
+        let _ = app.session.execute("roto.options", json!({"object": o}));
+    }
+}
+
 pub fn bar_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, bar: Rect, x: f32, layer: &Layer) {
     let t = app.tokens;
     let mut x = x;
-    let view = app.session.state.roto.view.clone();
-    for (id, label) in [("alpha", tr("Alpha")), ("alphaBoundary", tr("Boundary")), ("alphaOverlay", tr("Overlay"))] {
-        let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(66.0, 20.0));
-        let on = view == id;
-        if widgets::text_button(ui, r, label, on, &t, egui::Id::unique(("roto-view", id))).clicked() {
-            let v = if on { "none" } else { id };
-            let _ = app.session.execute("roto.options", json!({"view": v}));
-        }
-        app.auto.add(&format!("layerPanel.roto.view.{id}"), r, label);
-        x += 70.0;
-    }
+    view_menu(app, ui, pos2(x, bar.center().y - 10.0));
+    x += 136.0;
     let Some(g) = roto_group(layer) else { return };
     let uid = g.uid;
     let params = effectcraft_engine::effects::flatten_params(g, &mut |p| p.value.clone());
@@ -517,30 +563,10 @@ pub fn bar_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     // Objects: strokes belong to the current object; with a tracker each is followed on its own and the mattes are united.
     let objects = fx::data(&params).objects();
     let current = app.session.state.roto.object;
-    let known = objects.contains(&current);
-    let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(104.0, 20.0));
     let strokes = fx::data(&params).strokes.iter().filter(|st| st.object == current && st.kind.is_segmentation()).count();
-    let label = if strokes == 0 { tr_args("Object {}", &[&(current + 1)]) } else { tr_args("Object {} ({})", &[&(current + 1), &strokes]) };
-    if widgets::text_button(ui, r, &label, false, &t, egui::Id::unique(("roto-object", uid))).clicked() {
-        // cycle through the objects that have strokes (and the empty one being drawn)
-        let mut all = objects.clone();
-        if !known {
-            all.push(current);
-            all.sort_unstable();
-        }
-        let next = all.iter().copied().find(|o| *o > current).or_else(|| all.first().copied()).unwrap_or(0);
-        let _ = app.session.execute("roto.options", json!({"object": next}));
-    }
-    p.circle_filled(pos2(r.min.x + 9.0, r.center().y), 4.0, object_color(current, app.session.state.roto.boundary_color));
-    app.auto.add("layerPanel.roto.object", r, &label);
-    x += 108.0;
-    let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(26.0, 20.0));
-    if widgets::text_button(ui, r, "+", false, &t, egui::Id::unique(("roto-object-new", uid))).clicked() {
-        let next = objects.iter().copied().chain([current]).max().map_or(0, |m| m + 1);
-        let _ = app.session.execute("roto.options", json!({"object": next}));
-    }
-    app.auto.add("layerPanel.roto.newObject", r, "New object");
-    x += 30.0;
+    let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(112.0, 20.0));
+    object_menu(app, ui, p, r, &objects, strokes, uid);
+    x += 116.0;
     // remove the current object's strokes (the object stays selected; with none left it is simply empty)
     if strokes > 0 {
         let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(26.0, 20.0));
