@@ -6,7 +6,7 @@
 //! settings live in [`crate::state::EaseCurvesState`] (serde, so agents can read and set them);
 //! applying runs the engine command `keys.applyEaseCurve`, reading runs `keys.easeCurve`.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use effectcraft_engine::keyframe::{EaseCurve, format_curve, parse_curve};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -177,7 +177,10 @@ fn editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut crat
         let id = egui::Id::unique(("ease-curve-handle", n));
         let resp = ui.interact(hr, id, Sense::drag());
         let label = if n == 0 { tr("Outgoing handle") } else { tr("Incoming handle") };
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, label));
+        // Screen readers get the handle's time and progress; the value is its progress.
+        let (hx, hy) = (c[n * 2], c[n * 2 + 1]);
+        let named = tr_args("{}: time {}, progress {}", &[&label, &format!("{hx:.2}"), &format!("{hy:.2}")]);
+        resp.widget_info(|| egui::WidgetInfo::slider(true, hy, &named));
         app.auto.add(&format!("easeCurves.handle{}", n + 1), hr, label);
         let hot = resp.hovered() || resp.dragged();
         p.circle_filled(h, if hot { 6.0 } else { 5.0 }, if hot { t.accent_hover } else { t.text });
@@ -205,8 +208,10 @@ fn editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut crat
         st.text = css.clone();
     }
     ui.horizontal(|ui| {
-        let r =
-            ui.add(egui::TextEdit::singleline(&mut st.text).desired_width((ui.available_width() - 56.0).max(80.0)).hint_text("cubic-bezier(x1, y1, x2, y2)"));
+        let l = ui.label(egui::RichText::new(tr("Curve")).color(t.text_dim));
+        let r = ui
+            .add(egui::TextEdit::singleline(&mut st.text).desired_width((ui.available_width() - 56.0).max(80.0)).hint_text("cubic-bezier(x1, y1, x2, y2)"))
+            .labelled_by(l.id);
         app.auto.add("easeCurves.text", r.rect, "cubic-bezier");
         st.editing = r.has_focus();
         if r.changed()
@@ -261,7 +266,9 @@ fn presets(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut cra
     let mut delete: Option<usize> = None;
     ui.label(egui::RichText::new(tr("Saved")).strong().color(t.text_dim));
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut st.new_name).desired_width((width - 56.0).max(80.0)).hint_text(tr("Name")));
+        let l = ui.label(egui::RichText::new(tr("Name")).color(t.text_dim));
+        let r =
+            ui.add(egui::TextEdit::singleline(&mut st.new_name).desired_width((ui.available_width() - 56.0).max(80.0)).hint_text(tr("Name"))).labelled_by(l.id);
         app.auto.add("easeCurves.name", r.rect, "Name");
         let b = ui.add_enabled(!st.new_name.trim().is_empty(), egui::Button::new(tr("Save")));
         app.auto.add("easeCurves.save", b.rect, "Save");
