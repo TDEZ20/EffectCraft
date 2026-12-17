@@ -9,7 +9,7 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::gaussian_blur;
+use effectcraft_raster::{Image, gaussian_blur};
 use rayon::prelude::*;
 
 use crate::keying::spec;
@@ -128,30 +128,9 @@ fn tys_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // The octave chain: each level blurs the previous one up to the next sigma.
     let (kx, ky) = (aspect.min(1.0), (2.0 - aspect).min(1.0));
     // Chromatic Spread: red leans to the wider octaves, blue to the tighter ones.
-    let wr = octave_weights(n, falloff, chroma * 1.5);
-    let wg = octave_weights(n, falloff, 0.0);
-    let wb = octave_weights(n, falloff, -chroma * 1.5);
-    // Each octave is added into one weighted sum as it is made, so only the sum and the
-    // current octave are held (not one full-size image per octave).
-    let mut sum = vec![[0.0f32; 4]; b.img.data.len()];
-    let mut prev_sigma = 0.0f64;
-    let mut cur = bright;
-    for j in 0..n {
-        let sigma = sigma_max / (2f64).powi((n - 1 - j) as i32);
-        let step = (sigma * sigma - prev_sigma * prev_sigma).max(0.0).sqrt();
-        if radius > 0.0 {
-            cur = gaussian_blur(&cur, step * kx, step * ky, false);
-        }
-        prev_sigma = sigma;
-        let (r, g, bl) = (wr[j], wg[j], wb[j]);
-        sum.par_iter_mut().zip(cur.data.par_iter()).for_each(|(acc, s)| {
-            acc[0] += s[0] * r;
-            acc[1] += s[1] * g;
-            acc[2] += s[2] * bl;
-            acc[3] += s[3] * g;
-        });
-    }
-    drop(cur);
+    let weights = [octave_weights(n, falloff, chroma * 1.5), octave_weights(n, falloff, 0.0), octave_weights(n, falloff, -chroma * 1.5)];
+    let sigmas: Vec<f64> = (0..n).map(|j| if radius > 0.0 { sigma_max / (2f64).powi((n - 1 - j) as i32) } else { 0.0 }).collect();
+    let sum = octave_sum(bright, &sigmas, [kx, ky], &weights, PYRAMID_SIGMA);
     let glow_tint = [1.0 + (tint[0] - 1.0) * tint_k, 1.0 + (tint[1] - 1.0) * tint_k, 1.0 + (tint[2] - 1.0) * tint_k];
 
     b.img.data.par_iter_mut().zip(sum.par_iter()).for_each(|(o, acc)| {
@@ -177,6 +156,84 @@ fn tys_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         *o = [disp(rgb[0] / out_a) * out_a, disp(rgb[1] / out_a) * out_a, disp(rgb[2] / out_a) * out_a, out_a];
     });
     b
+}
+
+/// The narrowest blur, in pixels of the reduced copy, that [`octave_sum`] runs on a copy at half
+/// the size again: wide enough that the halving's own softening and the scaling back up are
+/// lost in it.
+const PYRAMID_SIGMA: f64 = 2.0;
+
+/// The weighted sum of the octave chain of `bright`: octave `j` is `bright` blurred to
+/// `sigmas[j]` (times `k` per axis), weighted by `weights[0][j]` in red, `[1][j]` in green and
+/// alpha and `[2][j]` in blue. Each octave blurs the one before up to its own sigma and is added
+/// into the sum as it is made, so only the sum and one octave are held. An octave whose blur is
+/// at least `min_sigma` pixels on a copy at half the current size is worked out on such a copy
+/// (a pyramid): the wide octaves cost a fraction of a full-size blur and their memory.
+fn octave_sum(bright: Image, sigmas: &[f64], k: [f64; 2], weights: &[Vec<f32>; 3], min_sigma: f64) -> Vec<[f32; 4]> {
+    let (w, h) = (bright.width as usize, bright.height as usize);
+    let mut sum = vec![[0.0f32; 4]; bright.data.len()];
+    // The variance the chain has reached per axis, in full-size pixels squared, and the size
+    // reduction of `cur` (1, 2, 4, …).
+    let mut var = [0.0f64; 2];
+    let mut s = 1usize;
+    let mut cur = bright;
+    for (j, &sigma) in sigmas.iter().enumerate() {
+        let target = [sigma * k[0], sigma * k[1]];
+        while target[0].min(target[1]) / (2 * s) as f64 >= min_sigma && cur.width > 1 && cur.height > 1 {
+            cur = half(&cur);
+            // A 2×2 average spreads each axis by a quarter of a (pre-halving) pixel squared.
+            let added = 0.25 * (s * s) as f64;
+            var = [var[0] + added, var[1] + added];
+            s *= 2;
+        }
+        let step = [(target[0] * target[0] - var[0]).max(0.0).sqrt(), (target[1] * target[1] - var[1]).max(0.0).sqrt()];
+        if step[0] > 0.0 || step[1] > 0.0 {
+            cur = gaussian_blur(&cur, step[0] / s as f64, step[1] / s as f64, false);
+            var = [var[0].max(target[0] * target[0]), var[1].max(target[1] * target[1])];
+        }
+        let (r, g, bl) = (weights[0][j], weights[1][j], weights[2][j]);
+        let add = |acc: &mut [f32; 4], p: [f32; 4]| {
+            acc[0] += p[0] * r;
+            acc[1] += p[1] * g;
+            acc[2] += p[2] * bl;
+            acc[3] += p[3] * g;
+        };
+        if s == 1 {
+            sum.par_iter_mut().zip(cur.data.par_iter()).for_each(|(acc, p)| add(acc, *p));
+        } else {
+            let inv = 1.0 / s as f64;
+            sum.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+                let sy = (y as f64 + 0.5) * inv;
+                for (x, acc) in row.iter_mut().enumerate() {
+                    add(acc, cur.sample_bilinear_clamped((x as f64 + 0.5) * inv, sy));
+                }
+            });
+        }
+    }
+    debug_assert_eq!(sum.len(), w * h);
+    sum
+}
+
+/// `img` at half the size (rounded up), each pixel the average of a 2×2 block; a block past the
+/// right or bottom edge repeats the edge pixel.
+fn half(img: &Image) -> Image {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = Image::new(nw as u32, nh as u32);
+    out.data.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
+        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+        for (x, o) in row.iter_mut().enumerate() {
+            let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
+            let q = [img.data[y0 * w + x0], img.data[y0 * w + x1], img.data[y1 * w + x0], img.data[y1 * w + x1]];
+            for c in 0..4 {
+                o[c] = (q[0][c] + q[1][c] + q[2][c] + q[3][c]) * 0.25;
+            }
+        }
+    });
+    out
 }
 
 // ---- Ty's Shake --------------------------------------------------------------------------------
@@ -277,9 +334,9 @@ fn tys_shake(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let grow = diag * (pr.f("zoom").abs() / 100.0 + scale_up - 1.0) * 0.5;
         b.pad((amp + turn + grow).ceil() as u32 + 2);
     }
-    // Motion blur: average the shake over half a frame (a 180° shutter).
+    // Motion blur: average the shake over half a frame (a 180° shutter) centred on the frame.
     let fps = if ctx.env.frame_rate > 0.0 { ctx.env.frame_rate } else { 30.0 };
-    let samples: Vec<f64> = if pr.b("motionBlur") { (0..5).map(|k| ctx.time + k as f64 / 4.0 * 0.5 / fps).collect() } else { vec![ctx.time] };
+    let samples: Vec<f64> = if pr.b("motionBlur") { (0..5).map(|k| ctx.time + (k as f64 / 4.0 - 0.5) * 0.5 / fps).collect() } else { vec![ctx.time] };
     let centre = b.to_px([ctx.layer_size[0] / 2.0, ctx.layer_size[1] / 2.0]);
     // Inverse mappings (output pixel → source pixel) for each sample.
     let maps: Vec<[f64; 6]> = samples
@@ -324,6 +381,28 @@ fn tys_shake(ctx: &EffectCtx, mut b: Buf) -> Buf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_octaves_on_reduced_copies_look_like_full_size_ones() {
+        // A bright square on black, glowed with wide octaves at full size and on a pyramid.
+        let (w, h) = (160u32, 120u32);
+        let mut img = Image::new(w, h);
+        for y in 50..70 {
+            for x in 70..90 {
+                img.set(x, y, [4.0, 2.0, 1.0, 1.0]);
+            }
+        }
+        let sigmas = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        let weights = [octave_weights(6, 0.5, 0.3), octave_weights(6, 0.5, 0.0), octave_weights(6, 0.5, -0.3)];
+        let full = octave_sum(img.clone(), &sigmas, [1.0, 0.7], &weights, f64::INFINITY);
+        let pyr = octave_sum(img, &sigmas, [1.0, 0.7], &weights, PYRAMID_SIGMA);
+        let peak = full.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+        let worst = full.iter().zip(&pyr).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0.0f32, f32::max);
+        assert!(worst < peak * 0.03, "the pyramid glow strays {worst} from the full-size one (peak {peak})");
+        // The far haze is still there, not cut by the reduction.
+        let far = (60 * w + 20) as usize;
+        assert!(pyr[far][3] > 0.0 && (pyr[far][3] - full[far][3]).abs() < full[far][3] * 0.15);
+    }
 
     #[test]
     fn octave_weights_sum_to_one_and_falloff_moves_them() {
