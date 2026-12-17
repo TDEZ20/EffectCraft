@@ -258,7 +258,6 @@ fn editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut crat
 fn presets(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut crate::state::EaseCurvesState) -> bool {
     // ---- presets -------------------------------------------------------------------------------
     let width = ui.available_width();
-    let mut picked: Option<EaseCurve> = None;
     let mut delete: Option<usize> = None;
     ui.label(egui::RichText::new(tr("Saved")).strong().color(t.text_dim));
     ui.horizontal(|ui| {
@@ -273,7 +272,7 @@ fn presets(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut cra
             st.new_name.clear();
         }
     });
-    preset_grid(ui, t, width, st.saved.iter().map(|s| (s.name.as_str(), s.curve)), true, &mut picked, &mut delete);
+    let mut picked = preset_grid(app, ui, t, width, "saved", st.saved.iter().map(|s| (s.name.as_str(), s.curve)), Some(&mut delete));
     if let Some(i) = delete
         && i < st.saved.len()
     {
@@ -281,8 +280,7 @@ fn presets(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, st: &mut cra
     }
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("Built-in")).strong().color(t.text_dim));
-    let mut unused = None;
-    preset_grid(ui, t, width, BUILT_IN.iter().map(|(n, c)| (*n, *c)), false, &mut picked, &mut unused);
+    picked = preset_grid(app, ui, t, width, "builtIn", BUILT_IN.iter().map(|(n, c)| (*n, *c)), None).or(picked);
     if let Some(cv) = picked {
         st.curve = cv;
         st.editing = false;
@@ -316,16 +314,18 @@ fn commit(app: &mut EffectcraftApp, mut st: crate::state::EaseCurvesState, f: &F
 }
 
 /// Tiles of named curves, each with a small drawing of its shape. Click picks one; right-click
-/// on a deletable tile offers Delete.
+/// on a deletable tile offers Delete. Each tile's automation id is `easeCurves.<group>.<n>`
+/// (counted from 1).
 fn preset_grid<'a>(
+    app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
     t: &Tokens,
     width: f32,
+    group: &str,
     items: impl Iterator<Item = (&'a str, EaseCurve)>,
-    deletable: bool,
-    picked: &mut Option<EaseCurve>,
-    delete: &mut Option<usize>,
-) {
+    mut delete: Option<&mut Option<usize>>,
+) -> Option<EaseCurve> {
+    let mut picked = None;
     // As many columns as fit tiles at least 66 points wide; the tiles then stretch to fill the row.
     let gap = ui.spacing().item_spacing.x;
     let cols = (((width + gap) / (66.0 + gap)).floor() as usize).max(1);
@@ -333,7 +333,7 @@ fn preset_grid<'a>(
     let items: Vec<(&str, EaseCurve)> = items.collect();
     if items.is_empty() {
         ui.label(egui::RichText::new(tr("Save the current curve to keep it here")).size(11.0).color(t.text_faint));
-        return;
+        return None;
     }
     for row in items.chunks(cols).enumerate() {
         let (ri, chunk) = row;
@@ -342,6 +342,7 @@ fn preset_grid<'a>(
                 let idx = ri * cols + ci;
                 let (r, resp) = ui.allocate_exact_size(tile, Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *name));
+                app.auto.add(&format!("easeCurves.{group}.{}", idx + 1), r, name);
                 let p = ui.painter().with_clip_rect(r);
                 p.rect_filled(r, 3.0, if resp.hovered() { t.hover } else { t.field_bg });
                 let g = Rect::from_min_size(r.min + vec2(14.0, 6.0), vec2(r.width() - 28.0, 34.0));
@@ -349,9 +350,9 @@ fn preset_grid<'a>(
                 draw_curve(&p, *c, to_screen, Stroke::new(1.5, t.accent));
                 p.text(pos2(r.center().x, r.max.y - 9.0), Align2::CENTER_CENTER, *name, Tokens::ui(9.5), t.text);
                 if resp.clicked() {
-                    *picked = Some(*c);
+                    picked = Some(*c);
                 }
-                if deletable {
+                if let Some(delete) = delete.as_deref_mut() {
                     resp.context_menu(|ui| {
                         if ui.button(tr("Delete")).clicked() {
                             *delete = Some(idx);
@@ -363,4 +364,5 @@ fn preset_grid<'a>(
             }
         });
     }
+    picked
 }
