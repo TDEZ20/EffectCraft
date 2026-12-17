@@ -94,6 +94,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egu
     );
     let id = egui::Id::unique("roto-overlay");
     let job_id = egui::Id::unique("roto-overlay-job");
+    let failed_id = egui::Id::unique("roto-overlay-failed");
     let cached: Option<Overlay> = ctx.data(|d| d.get_temp(id));
     // The overlay renders the layer through its Roto Brush, which can mean segmenting many frames:
     // that runs on a worker so scrubbing never waits for it. One job at a time; while it runs the
@@ -108,10 +109,15 @@ pub fn draw_overlay(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egu
             let c = Overlay { key: jkey, tex, rect };
             ctx.data_mut(|d| d.insert_temp(id, c.clone()));
             cached = Some(c);
+        } else {
+            // Nothing to show for this key: remember it, so the same work is not started again
+            // on every repaint (an edit, a new frame or new view options make a new key).
+            ctx.data_mut(|d| d.insert_temp(failed_id, jkey));
         }
     }
     let busy = ctx.data(|d| d.get_temp::<OverlayJob>(job_id)).is_some();
-    if cached.as_ref().is_none_or(|c| c.key != key) {
+    let failed = ctx.data(|d| d.get_temp::<OverlayKey>(failed_id)).is_some_and(|k| k == key);
+    if !failed && cached.as_ref().is_none_or(|c| c.key != key) {
         if !busy {
             let result = std::sync::Arc::new(std::sync::Mutex::new(None));
             ctx.data_mut(|d| d.insert_temp(job_id, OverlayJob { result: result.clone() }));

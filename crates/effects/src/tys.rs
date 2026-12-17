@@ -127,31 +127,35 @@ fn tys_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
     // The octave chain: each level blurs the previous one up to the next sigma.
     let (kx, ky) = (aspect.min(1.0), (2.0 - aspect).min(1.0));
-    let mut levels: Vec<Image> = Vec::with_capacity(n);
+    // Chromatic Spread: red leans to the wider octaves, blue to the tighter ones.
+    let wr = octave_weights(n, falloff, chroma * 1.5);
+    let wg = octave_weights(n, falloff, 0.0);
+    let wb = octave_weights(n, falloff, -chroma * 1.5);
+    // Each octave is added into one weighted sum as it is made, so only the sum and the
+    // current octave are held (not one full-size image per octave).
+    let mut sum = vec![[0.0f32; 4]; b.img.data.len()];
     let mut prev_sigma = 0.0f64;
     let mut cur = bright;
     for j in 0..n {
         let sigma = sigma_max / (2f64).powi((n - 1 - j) as i32);
         let step = (sigma * sigma - prev_sigma * prev_sigma).max(0.0).sqrt();
-        cur = if radius > 0.0 { gaussian_blur(&cur, step * kx, step * ky, false) } else { cur };
+        if radius > 0.0 {
+            cur = gaussian_blur(&cur, step * kx, step * ky, false);
+        }
         prev_sigma = sigma;
-        levels.push(cur.clone());
+        let (r, g, bl) = (wr[j], wg[j], wb[j]);
+        sum.par_iter_mut().zip(cur.data.par_iter()).for_each(|(acc, s)| {
+            acc[0] += s[0] * r;
+            acc[1] += s[1] * g;
+            acc[2] += s[2] * bl;
+            acc[3] += s[3] * g;
+        });
     }
-    // Chromatic Spread: red leans to the wider octaves, blue to the tighter ones.
-    let wr = octave_weights(n, falloff, chroma * 1.5);
-    let wg = octave_weights(n, falloff, 0.0);
-    let wb = octave_weights(n, falloff, -chroma * 1.5);
+    drop(cur);
     let glow_tint = [1.0 + (tint[0] - 1.0) * tint_k, 1.0 + (tint[1] - 1.0) * tint_k, 1.0 + (tint[2] - 1.0) * tint_k];
 
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, o)| {
-        let mut g = [0.0f32; 4];
-        for (j, lv) in levels.iter().enumerate() {
-            let s = lv.data[i];
-            g[0] += s[0] * wr[j];
-            g[1] += s[1] * wg[j];
-            g[2] += s[2] * wb[j];
-            g[3] += s[3] * wg[j];
-        }
+    b.img.data.par_iter_mut().zip(sum.par_iter()).for_each(|(o, acc)| {
+        let mut g = *acc;
         for c in 0..3 {
             g[c] *= glow_tint[c];
         }

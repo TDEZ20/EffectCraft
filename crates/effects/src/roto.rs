@@ -241,9 +241,10 @@ impl Default for SegCache {
     }
 }
 
-/// Decoded segmentations (about ten 4K frames), then encoded ones.
-const HOT_BYTES: usize = 192 << 20;
-const COLD_BYTES: usize = 256 << 20;
+/// Decoded segmentations (about six 4K frames), then encoded ones. With the pass's frame
+/// memory, a Roto Brush pass stays near 1 GB.
+const HOT_BYTES: usize = 128 << 20;
+const COLD_BYTES: usize = 192 << 20;
 
 fn seg_bytes(s: &FrameSeg) -> usize {
     s.matte.len() + s.refine.len()

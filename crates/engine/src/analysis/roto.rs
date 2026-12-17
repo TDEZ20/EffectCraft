@@ -458,15 +458,16 @@ struct Work {
     object_matte: bool,
 }
 
+/// The memory a pass keeps the layer's rendered pieces in (see `run_work`): about three 4K
+/// frames, enough for held frames (Posterize Time) to skip decoding again.
+const PASS_CACHE: usize = 448 << 20;
+
+/// The memory [`FrameSource`] keeps its frames in (two 4K frames).
+const FRAME_MEMORY: usize = 272 << 20;
+
 /// Renders the effect's input frames for a worker, keeping the last few. With a browser job
 /// worker's GPU (deferred readbacks), [`FrameSource::prefetch`] renders the frames a step
 /// will read in passes beforehand; [`FrameSource::get`] renders on the CPU what it lacks.
-/// The memory a pass keeps the layer's rendered pieces in (see `run_work`).
-const PASS_CACHE: usize = 640 << 20;
-
-/// The memory [`FrameSource`] keeps its frames in.
-const FRAME_MEMORY: usize = 384 << 20;
-
 pub(crate) struct FrameSource<'a> {
     r: Renderer<'a>,
     accel: Option<&'a dyn effectcraft_render::Accelerator>,
