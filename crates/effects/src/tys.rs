@@ -9,7 +9,7 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::{Image, gaussian_blur};
+use effectcraft_raster::gaussian_blur;
 use rayon::prelude::*;
 
 use crate::keying::spec;
