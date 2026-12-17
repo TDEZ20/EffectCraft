@@ -1,9 +1,9 @@
 ---
-name: resume-codex-loop
-description: Pick the Claude ↔ Codex review loop on Ty's EffectCraft fork back up in a new chat. Use when Ty says "resume", "pick back up", "get caught up", "keep watching the PR with Codex", or runs /resume-codex-loop.
+name: effectcraft-tweaks-and-plugins
+description: Pick the Claude ↔ Codex review loop on Ty's EffectCraft fork back up in a new chat. Use when Ty says "resume", "pick back up", "get caught up", "keep watching the PR with Codex", "EffectCraft tweaks and plugins", or runs /effectcraft-tweaks-and-plugins.
 ---
 
-# Resume the Claude ↔ Codex review loop
+# EffectCraft Tweaks and Plugins: resume the Claude ↔ Codex review loop
 
 You are picking up an ongoing setup on Ty's EffectCraft fork. Read this whole file, do the
 steps in order, then tell Ty in a few bullets where things stand.
