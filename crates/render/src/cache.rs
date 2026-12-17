@@ -49,50 +49,8 @@ pub struct LayerCache {
     gate: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
-/// A kept buffer: as rendered, or (once it is no longer recent) packed to half floats, half the
-/// memory: the same picture to 1/2048 of a stop, so twice as many layers stay cached.
-#[derive(Clone)]
-enum Held {
-    Full(Arc<Buf>),
-    Half(Arc<HalfBuf>),
-}
-
-struct HalfBuf {
-    width: u32,
-    height: u32,
-    offset: [f64; 2],
-    scale: f64,
-    data: Vec<half::f16>,
-}
-
-/// Buffers smaller than this are not worth packing.
-const PACK_MIN: usize = 1 << 20;
-
-impl HalfBuf {
-    fn pack(b: &Buf) -> HalfBuf {
-        use rayon::prelude::*;
-        let src: &[f32] = b.img.data.as_flattened();
-        let mut data = vec![half::f16::ZERO; src.len()];
-        data.par_chunks_mut(1 << 16).zip(src.par_chunks(1 << 16)).for_each(|(d, s)| {
-            for (d, s) in d.iter_mut().zip(s) {
-                // (beyond the half range: its largest value, not infinity)
-                *d = half::f16::from_f32(s.clamp(-65504.0, 65504.0));
-            }
-        });
-        HalfBuf { width: b.img.width, height: b.img.height, offset: b.offset, scale: b.scale, data }
-    }
-
-    fn unpack(&self) -> Buf {
-        use half::slice::HalfFloatSliceExt;
-        use rayon::prelude::*;
-        let mut img = effectcraft_raster::Image::new(self.width, self.height);
-        img.data.as_flattened_mut().par_chunks_mut(1 << 16).zip(self.data.par_chunks(1 << 16)).for_each(|(d, s)| s.convert_to_f32_slice(d));
-        Buf { img, offset: self.offset, scale: self.scale }
-    }
-}
-
 struct Entry {
-    buf: Held,
+    buf: Arc<Buf>,
     /// The source files the buffer was made of (see [`crate::reads`]).
     files: Arc<ReadFiles>,
     bytes: usize,
@@ -136,7 +94,7 @@ impl Inner {
     /// The least recently used entry nobody else holds (a render using its buffer): what the
     /// memory accountant may drop to free memory now.
     fn oldest_free_key(&self) -> Option<u64> {
-        self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| !matches!(&e.buf, Held::Full(b) if Arc::strong_count(b) > 1)))
+        self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| Arc::strong_count(&e.buf) == 1))
     }
 
     /// Mark the entry under `key` as used at `now` (the clock), for `order` and the accountant.
@@ -369,31 +327,10 @@ impl LayerCache {
     /// here, not the order of the two, keeps it from being served.)
     /// Whether a buffer is kept in memory under `key` (a peek: no hit, no miss, no disk read).
     pub(crate) fn holds(&self, key: u64) -> bool {
-        self.held(key, false).is_some()
+        self.kept(key, false).is_some()
     }
 
     fn kept(&self, key: u64, hit: bool) -> Option<(Arc<Buf>, Arc<ReadFiles>)> {
-        let (held, files) = self.held(key, hit)?;
-        let half = match held {
-            Held::Full(b) => return Some((b, files)),
-            Held::Half(h) => h,
-        };
-        // Unpacked outside the lock (renders on other threads use the cache meanwhile), then kept
-        // as it is again: it is in use.
-        let buf = Arc::new(half.unpack());
-        if let Ok(mut g) = self.inner.lock()
-            && let Some(e) = g.map.get_mut(&key)
-            && matches!(&e.buf, Held::Half(h) if Arc::ptr_eq(h, &half))
-        {
-            let full = buf_bytes(&buf);
-            let was = std::mem::replace(&mut e.bytes, full);
-            e.buf = Held::Full(buf.clone());
-            g.bytes = g.bytes.saturating_add(full).saturating_sub(was);
-        }
-        Some((buf, files))
-    }
-
-    fn held(&self, key: u64, hit: bool) -> Option<(Held, Arc<ReadFiles>)> {
         let found = {
             let mut g = self.inner.lock().ok()?;
             g.clock += 1;
@@ -450,11 +387,8 @@ impl LayerCache {
         let now = g.clock;
         if let Some(e) = g.map.get(&key) {
             // (one made before a drop gives way: see [`LayerCache::kept`])
-            // (a packed one gives way to the fresh buffer)
-            if !self.made_before_a_drop(&e.files)
-                && let Held::Full(b) = &e.buf
-            {
-                let kept = (b.clone(), e.files.clone());
+            if !self.made_before_a_drop(&e.files) {
+                let kept = (e.buf.clone(), e.files.clone());
                 g.touch(key, now);
                 return kept;
             }
@@ -465,66 +399,16 @@ impl LayerCache {
         if self.made_before_a_drop(&files) {
             return (buf, files);
         }
-        g.put(key, Entry { buf: Held::Full(buf.clone()), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us });
+        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us });
         if g.bytes > g.budget {
-            // Down to 3/4 of the budget: the least recently used are packed, then dropped.
+            // Evict least-recently used entries down to 3/4 of the budget.
             let target = g.budget / 4 * 3;
-            Self::shrink(g, &self.inner, target);
-        } else {
-            drop(g);
+            g.evict_to(target);
         }
+        drop(g);
         // (with the lock released: the accountant asks every cache for its bytes)
         crate::memory::Accountant::global().note_growth(bytes);
         (buf, files)
-    }
-
-    /// Bring the cache down to `target` bytes: the least recently used buffers nobody else holds are
-    /// packed to half floats (outside the lock: renders on other threads go on meanwhile); when
-    /// that is not enough, the least recently used are dropped.
-    fn shrink(mut g: std::sync::MutexGuard<'_, Inner>, inner: &Mutex<Inner>, target: usize) {
-        let mut projected = g.bytes;
-        let mut pack = vec![];
-        for k in g.order.values().copied() {
-            if projected <= target {
-                break;
-            }
-            if let Some(e) = g.map.get(&k)
-                && let Held::Full(b) = &e.buf
-                && Arc::strong_count(b) == 1
-                && e.bytes >= PACK_MIN
-            {
-                projected -= e.bytes / 2;
-                pack.push(k);
-            }
-        }
-        // What packing cannot save is dropped, oldest first (but not what is being packed).
-        while projected > target {
-            let Some(k) = g.order.values().copied().find(|k| !pack.contains(k)) else { break };
-            projected = projected.saturating_sub(g.evict(k));
-        }
-        let taken: Vec<(u64, Entry)> = pack.into_iter().filter_map(|k| g.take(k).map(|e| (k, e))).collect();
-        drop(g);
-        if taken.is_empty() {
-            return;
-        }
-        let packed: Vec<(u64, Entry)> = taken
-            .into_iter()
-            .map(|(k, e)| {
-                let h = match &e.buf {
-                    Held::Full(b) => Arc::new(HalfBuf::pack(b)),
-                    Held::Half(h) => h.clone(),
-                };
-                let bytes = h.data.len() * std::mem::size_of::<half::f16>();
-                (k, Entry { buf: Held::Half(h), bytes, ..e })
-            })
-            .collect();
-        let Ok(mut g) = inner.lock() else { return };
-        for (k, e) in packed {
-            // (unless it was made again meanwhile, or its use-time slot was taken)
-            if !g.map.contains_key(&k) && !g.order.contains_key(&e.last_use) {
-                g.put(k, e);
-            }
-        }
     }
 
     /// The memory budget in bytes.
@@ -1239,32 +1123,6 @@ mod shared_insert_tests {
         assert!(cache.oldest().is_none() && cache.drop_oldest() == 0, "only a held buffer left");
         drop(held);
         assert!(cache.drop_oldest() > 0, "let go: offered");
-    }
-
-    /// A full cache packs its least recently used buffers to half floats before it drops any: more
-    /// of them stay, and a packed one comes back as the same picture.
-    #[test]
-    fn a_full_cache_packs_old_buffers_and_keeps_more_of_them() {
-        // 2 MB buffers in an 8 MB cache: three fit as rendered.
-        let side = 362u32;
-        let cache = LayerCache::new(8 << 20);
-        let buf = |v: f32| {
-            let mut img = Image::new(side, side);
-            img.data.iter_mut().enumerate().for_each(|(i, p)| *p = [v, (i % 97) as f32 / 97.0, 0.25, 1.0]);
-            Arc::new(Buf { img, offset: [1.0, 2.0], scale: 0.5 })
-        };
-        for k in 0..6u64 {
-            drop(cache.insert(k, buf(k as f32 / 10.0 + 0.01), Default::default()));
-        }
-        let kept = (0..6u64).filter(|k| cache.holds(*k)).count();
-        assert!(kept > 3, "more than the three that fit unpacked stay: {kept}");
-        assert!(cache.stats().bytes <= 8 << 20, "within the budget");
-        let first = (0..6u64).find(|k| cache.holds(*k)).expect("an old one is kept");
-        let back = cache.get(first).unwrap().0;
-        let want = buf(first as f32 / 10.0 + 0.01);
-        assert_eq!((back.img.width, back.offset, back.scale), (want.img.width, want.offset, want.scale));
-        let worst = back.img.data.iter().zip(&want.img.data).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0f32, f32::max);
-        assert!(worst < 1e-3, "the same picture to half-float precision: {worst}");
     }
 
     /// Two renders of one layer kept under one key: the buffer kept first stays in the cache.
