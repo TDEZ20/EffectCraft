@@ -1310,8 +1310,8 @@ fn label_swatch(
 /// with selection, Shift/Cmd ranges, keyboard navigation, inline rename, drag-and-drop move,
 /// marquee selection and context menus. Only the rows in view are drawn. File commands are queued
 /// and run through [`crate::menus::invoke`] at the end, with failures shown in `app.ui.status`.
-/// With footage missing, a button under the search field that searches a folder (and its
-/// subfolders) for the missing files; returns where it ends.
+/// With footage missing, a button under the search field that searches the folders the user
+/// chooses (and their subfolders) for the missing files; returns where it ends.
 fn missing_banner(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p: &egui::Painter, at: egui::Pos2, width: f32) -> Option<f32> {
     let t = app.tokens;
     let n = app.session.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if f.missing)).count();
@@ -1321,7 +1321,7 @@ fn missing_banner(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let r = Rect::from_min_size(at, vec2(width.max(40.0), 22.0));
     let label = if n == 1 { crate::i18n::tr("1 missing file — Relink…").to_owned() } else { crate::i18n::tr_args("{} missing files — Relink…", &[&n]) };
     let resp = widgets::text_button(ui, r, &label, false, &t, egui::Id::unique("project-missing"))
-        .on_hover_text(crate::i18n::tr("Choose a folder: its subfolders are searched too, and each missing file found by name is relinked"));
+        .on_hover_text(crate::i18n::tr("Choose the folders to search (Cmd-click for several): only those and the folders inside them are searched, and each missing file found by name is relinked"));
     // A warning stripe before the label (the text says it too).
     p.rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 2.0, t.warning);
     app.auto.add("project.missingBanner", r, &label);

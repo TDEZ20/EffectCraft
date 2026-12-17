@@ -189,6 +189,7 @@ fn title(dialog: &FileDialog) -> &'static str {
     match dialog {
         FileDialog::Open { .. } | FileDialog::OpenProject | FileDialog::Script { .. } => "Open",
         FileDialog::Folder | FileDialog::ScriptFolder { .. } => "Choose Folder",
+        FileDialog::Folders => "Choose Folders",
         FileDialog::Save { .. } | FileDialog::ScriptSave { .. } => "Save",
     }
 }
@@ -325,6 +326,7 @@ fn pick_blocking(dialog: FileDialog) -> Vec<String> {
         }
         FileDialog::OpenProject => one(rfd::FileDialog::new().add_filter("EffectCraft Project", &["ecproj", "ecprojx"]).pick_file()),
         FileDialog::Folder => one(rfd::FileDialog::new().pick_folder()),
+        FileDialog::Folders => all(rfd::FileDialog::new().set_title("Choose the folders to search (Cmd-click for several)").pick_folders()),
         FileDialog::Save { default, ext, project } => {
             let at = std::path::Path::new(&default);
             let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -411,6 +413,10 @@ fn open(dialog: FileDialog, frame: &eframe::Frame) -> Answer {
         FileDialog::Folder => {
             let f = parented(frame).pick_folder();
             Box::pin(async move { path(f.await) })
+        }
+        FileDialog::Folders => {
+            let f = parented(frame).set_title("Choose the folders to search (Cmd-click for several)").pick_folders();
+            Box::pin(async move { paths(f.await) })
         }
         FileDialog::Save { default, ext, project } => {
             let at = std::path::Path::new(&default);

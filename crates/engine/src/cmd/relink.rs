@@ -18,13 +18,20 @@ fn enabled(_: &Session) -> std::result::Result<(), String> {
     if cfg!(target_arch = "wasm32") { Err("folder relinking requires the desktop filesystem".into()) } else { Ok(()) }
 }
 
-fn files(folder: &Path, ctl: &crate::jobs::TaskCtl) -> std::result::Result<BTreeMap<String, Vec<String>>, String> {
-    let mut pending = vec![folder.to_path_buf()];
+/// The files under `roots` (and their subfolders) by name; only these folders are searched.
+fn files(roots: &[std::path::PathBuf], ctl: &crate::jobs::TaskCtl) -> std::result::Result<BTreeMap<String, Vec<String>>, String> {
+    let mut pending = roots.to_vec();
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut count = 0usize;
     while let Some(dir) = pending.pop() {
         ctl.message(dir.display().to_string());
-        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // A subfolder that can't be read (macOS privacy protection, a cloud folder offline) is
+        // skipped, not the end of the search; only the chosen folder itself must be readable.
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if roots.contains(&dir) => return Err(format!("{}: {e}", dir.display())),
+            Err(_) => continue,
+        };
         for entry in entries {
             if ctl.cancelled() {
                 return Err(crate::render_queue::CANCELLED.into());
@@ -33,8 +40,8 @@ fn files(folder: &Path, ctl: &crate::jobs::TaskCtl) -> std::result::Result<BTree
             if count > ENTRY_LIMIT {
                 return Err(format!("search exceeds {ENTRY_LIMIT} entries; choose a smaller folder"));
             }
-            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let ty = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            let Ok(entry) = entry else { continue };
+            let Ok(ty) = entry.file_type() else { continue };
             // Do not follow symlinks: no cycles or traversal outside the chosen tree.
             if ty.is_dir() {
                 pending.push(entry.path());
@@ -46,7 +53,9 @@ fn files(folder: &Path, ctl: &crate::jobs::TaskCtl) -> std::result::Result<BTree
         }
     }
     for paths in found.values_mut() {
+        // (a folder chosen inside another chosen one lists its files once)
         paths.sort();
+        paths.dedup();
     }
     Ok(found)
 }
@@ -76,10 +85,23 @@ fn sequence_at(old: &Footage, path: &str) -> Option<Vec<String>> {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let folder = str_p(p, "folder").filter(|f| !f.trim().is_empty()).ok_or_else(|| bad(COMMAND, "missing `folder`"))?;
-    let folder = std::fs::canonicalize(folder).map_err(|e| bad(COMMAND, format!("{folder}: {e}")))?;
-    if !folder.is_dir() {
-        return Err(bad(COMMAND, "folder must be a directory"));
+    // `folders` (one or more) or `folder`: only these, and the folders inside them, are searched.
+    let mut asked: Vec<String> =
+        p.get("folders").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    asked.extend(str_p(p, "folder").map(str::to_string));
+    asked.retain(|f| !f.trim().is_empty());
+    if asked.is_empty() {
+        return Err(bad(COMMAND, "missing `folders` (the folders to search)"));
+    }
+    let mut roots = vec![];
+    for f in &asked {
+        let dir = std::fs::canonicalize(f).map_err(|e| bad(COMMAND, format!("{f}: {e}")))?;
+        if !dir.is_dir() {
+            return Err(bad(COMMAND, format!("{f} is not a folder")));
+        }
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
     }
     let importer = s.importer.clone().ok_or_else(|| bad(COMMAND, "media import is not available in this build"))?;
     let services = s.services.clone();
@@ -96,7 +118,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let dry_run = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
-        let index = files(&folder, ctl)?;
+        let index = files(&roots, ctl)?;
         // Each candidate file is probed once, however many missing items share its name.
         let mut probes: HashMap<String, std::result::Result<Footage, String>> = HashMap::new();
         let mut rows = vec![];
@@ -191,7 +213,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Relink Missing Footage...",
         ["File", "Dependencies"],
         None,
-        "{folder: string (recursive desktop search, no symlinks; max 100000 entries), dryRun?: bool (report only), wait?: bool (return results inline; otherwise jobs.list/jobs.wait)} — relinks only unique exact filenames with compatible metadata; preserves interpretation and sequence ranges. Reports high/low confidence and ambiguous, incompatible, unsupported or notFound items.",
+        "{folders: [string] | folder: string (only these folders and their subfolders are searched, no symlinks; max 100000 entries; unreadable subfolders are skipped), dryRun?: bool (report only), wait?: bool (return results inline; otherwise jobs.list/jobs.wait)} — relinks only unique exact filenames with compatible metadata; preserves interpretation and sequence ranges. Reports high/low confidence and ambiguous, incompatible, unsupported or notFound items.",
         enabled,
         run
     )]
@@ -254,6 +276,27 @@ mod tests {
     fn get(s: &Session, id: ItemId) -> Footage {
         let ItemKind::Footage(f) = &s.project.item(id).unwrap().kind else { panic!("footage") };
         f.clone()
+    }
+
+    /// Only the chosen folders (and the folders inside them) are searched: a file elsewhere is not
+    /// found, and the files in each chosen folder are.
+    #[test]
+    fn only_the_chosen_folders_are_searched() {
+        let dir = Fixture::new();
+        let mut s = Session { importer: Some(Arc::new(Probe)), ..Default::default() };
+        let mut ids = vec![];
+        for name in ["a.png", "b.png", "c.png"] {
+            let path = dir.file(&format!("old/{name}"), b"valid");
+            ids.push(ItemId(s.execute("file.import", json!({"paths": [path.clone()], "sequence": false})).unwrap()["items"][0].as_u64().unwrap()));
+            std::fs::remove_file(path).unwrap();
+        }
+        dir.file("sfx/deep/a.png", b"valid");
+        dir.file("images/b.png", b"valid");
+        dir.file("elsewhere/c.png", b"valid");
+        let r = s.execute(COMMAND, json!({"folders": [dir.0.join("sfx"), dir.0.join("images")], "wait": true})).unwrap();
+        assert_eq!(r["relinked"], 2, "{r}");
+        assert!(get(&s, ids[0]).path.contains("sfx") && get(&s, ids[1]).path.contains("images"));
+        assert!(get(&s, ids[2]).path.contains("old"), "a folder that was not chosen is not searched");
     }
 
     #[test]
