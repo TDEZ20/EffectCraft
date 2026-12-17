@@ -1334,7 +1334,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 ov::begin_key_drag(app, ectx, &key_hits, press, map.to_comp(press), mods.shift).map(Gesture::Overlay)
             }
             // A character's pivot X on a selected text layer: drag it to move Grouping Alignment.
-            Tool::Selection | Tool::PanBehind if char_pivot_at(ectx, &selected, &map, press, CHAR_PIVOT_REACH).is_some() => {
+            // A bounding-box handle within reach keeps the press (small text puts its end pivots
+            // on the box's side handles).
+            Tool::Selection | Tool::PanBehind
+                if !handle_hits.iter().any(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0)
+                    && char_pivot_at(ectx, &selected, &map, press, CHAR_PIVOT_REACH).is_some() =>
+            {
                 char_pivot_at(ectx, &selected, &map, press, CHAR_PIVOT_REACH).and_then(|(layer, span, start_align)| {
                     let l = comp.layer(layer)?;
                     Some(Gesture::GroupAlign { layer, span, start_align, start: map.to_comp(press), inv: l2c(ectx, l).0.inverse().unwrap_or(Mat3::IDENTITY) })
