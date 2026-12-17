@@ -61,6 +61,10 @@ fn files(roots: &[std::path::PathBuf], ctl: &crate::jobs::TaskCtl) -> std::resul
 }
 
 fn compatible(old: &Footage, new: &Footage) -> bool {
+    // A 3D model has no pixel size: the same format and mesh summary (in `codec`) is the match.
+    if old.kind == FootageKind::Model || new.kind == FootageKind::Model {
+        return old.kind == new.kind && !old.codec.is_empty() && old.codec == new.codec;
+    }
     let kind = if old.kind == FootageKind::Sequence { FootageKind::Still } else { old.kind };
     kind == new.kind
         && old.width == new.width
@@ -127,7 +131,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             if !ctl.progress(n as u64, missing.len() as u64) {
                 return Err(crate::render_queue::CANCELLED.into());
             }
-            let supported = matches!(old.kind, FootageKind::Still | FootageKind::Sequence | FootageKind::Video | FootageKind::Audio)
+            let supported = matches!(old.kind, FootageKind::Still | FootageKind::Sequence | FootageKind::Video | FootageKind::Audio | FootageKind::Model)
                 && old.layer.is_none() && old.page == 0;
             let name = Path::new(&old.path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
             let paths = index.get(name).map_or(&[][..], Vec::as_slice);
@@ -452,6 +456,58 @@ mod tests {
         assert!(compatible(&old, &new), "conformed playback preserves native frame count");
         assert!(!compatible(&old, &Footage { duration: crate::time::Tick::from_seconds_f64(2.0), ..new.clone() }));
         assert!(!compatible(&old, &Footage { width: 128, ..new }));
+    }
+
+    /// A 3D model probe: its contents stand for its meshes (`codec` carries the mesh summary).
+    struct ModelProbe;
+    impl crate::Importer for ModelProbe {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let summary = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+            Ok(Footage { path: path.into(), kind: FootageKind::Model, codec: format!("GLB ({summary})"), ..Default::default() })
+        }
+    }
+
+    /// A missing 3D model used by a 3D model layer: (session, item).
+    fn missing_model(dir: &Fixture) -> (Session, ItemId) {
+        let mut s = Session { importer: Some(Arc::new(ModelProbe)), ..Default::default() };
+        let path = dir.file("old/chair.glb", b"2 meshes");
+        let id = ItemId(s.execute("file.import", json!({"paths": [path.clone()]})).unwrap()["items"][0].as_u64().unwrap());
+        s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "duration": 1})).unwrap();
+        s.execute("layer.addItem", json!({"item": id.0})).unwrap();
+        std::fs::remove_file(path).unwrap();
+        (s, id)
+    }
+
+    fn layer_source(s: &Session) -> effectcraft_project::LayerSource {
+        s.project.comp(s.active_comp_id().unwrap()).unwrap().layers[0].source.clone()
+    }
+
+    /// Searching a folder finds a moved 3D model, and a different model with the same name is not
+    /// taken for it.
+    #[test]
+    fn folder_search_relinks_a_moved_3d_model() {
+        let dir = Fixture::new();
+        let (mut s, id) = missing_model(&dir);
+        dir.file("new/models/chair.glb", b"9 meshes");
+        assert_ne!(search(&mut s, &dir, false)["relinked"], 1, "a different model of the same name is not a match");
+        std::fs::remove_file(dir.0.join("new/models/chair.glb")).unwrap();
+        dir.file("new/models/chair.glb", b"2 meshes");
+        let r = search(&mut s, &dir, false);
+        assert_eq!(r["relinked"], 1, "{r}");
+        assert!(get(&s, id).path.contains("models") && !get(&s, id).missing);
+        assert!(matches!(layer_source(&s), effectcraft_project::LayerSource::Model { item } if item == id));
+    }
+
+    /// Locating a missing 3D model keeps its layers 3D model layers (not flat footage layers).
+    #[test]
+    fn locating_a_missing_3d_model_keeps_its_model_layers() {
+        let dir = Fixture::new();
+        let (mut s, id) = missing_model(&dir);
+        let new = dir.file("new/chair.glb", b"2 meshes");
+        s.execute("file.replaceFootage", json!({"items": [id.0], "path": new})).unwrap();
+        assert!(!get(&s, id).missing);
+        assert!(matches!(layer_source(&s), effectcraft_project::LayerSource::Model { item } if item == id), "{:?}", layer_source(&s));
     }
 
     #[cfg(unix)]

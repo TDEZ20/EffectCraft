@@ -1147,6 +1147,11 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         f.sync_sequence_duration();
     }
     let name = src.name();
+    // A 3D model's layers are model layers: it is only swapped for another model, and they stay so.
+    let was_model = matches!(s.project.item(item).map(|it| &it.kind), Some(ItemKind::Footage(old)) if old.kind == FootageKind::Model);
+    if was_model != (f.kind == FootageKind::Model) {
+        return Err(bad("file.replaceFootage", "a 3D model can only be replaced by another 3D model file"));
+    }
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
     // does when you locate one).
     let moved = match s.project.item(item).map(|it| &it.kind) {
@@ -1163,7 +1168,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
-        retarget_layers(proj, item, |_| LayerSource::Footage { item });
+        retarget_layers(proj, item, |_| if was_model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
         for (id, nf) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
