@@ -159,9 +159,9 @@ fn tys_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 /// The narrowest blur, in pixels of the reduced copy, that [`octave_sum`] runs on a copy at half
-/// the size again: wide enough that the halving's own softening and the scaling back up are
-/// lost in it.
-const PYRAMID_SIGMA: f64 = 2.0;
+/// the size again: wide enough that the halving's own softening, the box passes' rounding and
+/// the scaling back up are lost in it (at 2 pixels the far haze came out a fifth too bright).
+const PYRAMID_SIGMA: f64 = 3.0;
 
 /// The weighted sum of the octave chain of `bright`: octave `j` is `bright` blurred to
 /// `sigmas[j]` (times `k` per axis), weighted by `weights[0][j]` in red, `[1][j]` in green and
@@ -173,22 +173,31 @@ fn octave_sum(bright: Image, sigmas: &[f64], k: [f64; 2], weights: &[Vec<f32>; 3
     let (w, h) = (bright.width as usize, bright.height as usize);
     let mut sum = vec![[0.0f32; 4]; bright.data.len()];
     // The variance the chain has reached per axis, in full-size pixels squared, and the size
-    // reduction of `cur` (1, 2, 4, …).
+    // reduction of `cur` per axis (1, 2, 4, …): each axis halves on its own, so a blur along one
+    // axis only (Aspect Ratio at either end) still runs on a reduced copy.
     let mut var = [0.0f64; 2];
-    let mut s = 1usize;
+    let mut s = [1usize; 2];
     let mut cur = bright;
     for (j, &sigma) in sigmas.iter().enumerate() {
         let target = [sigma * k[0], sigma * k[1]];
-        while target[0].min(target[1]) / (2 * s) as f64 >= min_sigma && cur.width > 1 && cur.height > 1 {
-            cur = half(&cur);
-            // A 2×2 average spreads each axis by a quarter of a (pre-halving) pixel squared.
-            let added = 0.25 * (s * s) as f64;
-            var = [var[0] + added, var[1] + added];
-            s *= 2;
+        loop {
+            let hx = target[0] / (2 * s[0]) as f64 >= min_sigma && cur.width > 1;
+            let hy = target[1] / (2 * s[1]) as f64 >= min_sigma && cur.height > 1;
+            if !hx && !hy {
+                break;
+            }
+            cur = half(&cur, hx, hy);
+            // A 2-pixel average spreads its axis by a quarter of a (pre-halving) pixel squared.
+            for (a, halved) in [hx, hy].into_iter().enumerate() {
+                if halved {
+                    var[a] += 0.25 * (s[a] * s[a]) as f64;
+                    s[a] *= 2;
+                }
+            }
         }
         let step = [(target[0] * target[0] - var[0]).max(0.0).sqrt(), (target[1] * target[1] - var[1]).max(0.0).sqrt()];
         if step[0] > 0.0 || step[1] > 0.0 {
-            cur = gaussian_blur(&cur, step[0] / s as f64, step[1] / s as f64, false);
+            cur = gaussian_blur(&cur, step[0] / s[0] as f64, step[1] / s[1] as f64, false);
             var = [var[0].max(target[0] * target[0]), var[1].max(target[1] * target[1])];
         }
         let (r, g, bl) = (weights[0][j], weights[1][j], weights[2][j]);
@@ -198,14 +207,14 @@ fn octave_sum(bright: Image, sigmas: &[f64], k: [f64; 2], weights: &[Vec<f32>; 3
             acc[2] += p[2] * bl;
             acc[3] += p[3] * g;
         };
-        if s == 1 {
+        if s == [1, 1] {
             sum.par_iter_mut().zip(cur.data.par_iter()).for_each(|(acc, p)| add(acc, *p));
         } else {
-            let inv = 1.0 / s as f64;
+            let inv = [1.0 / s[0] as f64, 1.0 / s[1] as f64];
             sum.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
-                let sy = (y as f64 + 0.5) * inv;
+                let sy = (y as f64 + 0.5) * inv[1];
                 for (x, acc) in row.iter_mut().enumerate() {
-                    add(acc, cur.sample_bilinear_clamped((x as f64 + 0.5) * inv, sy));
+                    add(acc, cur.sample_bilinear_clamped((x as f64 + 0.5) * inv[0], sy));
                 }
             });
         }
@@ -214,19 +223,21 @@ fn octave_sum(bright: Image, sigmas: &[f64], k: [f64; 2], weights: &[Vec<f32>; 3
     sum
 }
 
-/// `img` at half the size (rounded up), each pixel the average of a 2×2 block; a block past the
-/// right or bottom edge repeats the edge pixel.
-fn half(img: &Image) -> Image {
+/// `img` at half the width if `hx` and half the height if `hy` (rounded up), each pixel the
+/// average of the 2 (or 2×2) it covers; a pair past the right or bottom edge repeats the edge
+/// pixel.
+fn half(img: &Image, hx: bool, hy: bool) -> Image {
     let (w, h) = (img.width as usize, img.height as usize);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || (!hx && !hy) {
         return img.clone();
     }
-    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+    let (fx, fy) = (if hx { 2 } else { 1 }, if hy { 2 } else { 1 });
+    let (nw, nh) = (w.div_ceil(fx), h.div_ceil(fy));
     let mut out = Image::new(nw as u32, nh as u32);
     out.data.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
-        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+        let (y0, y1) = (fy * y, (fy * y + fy - 1).min(h - 1));
         for (x, o) in row.iter_mut().enumerate() {
-            let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
+            let (x0, x1) = (fx * x, (fx * x + fx - 1).min(w - 1));
             let q = [img.data[y0 * w + x0], img.data[y0 * w + x1], img.data[y1 * w + x0], img.data[y1 * w + x1]];
             for c in 0..4 {
                 o[c] = (q[0][c] + q[1][c] + q[2][c] + q[3][c]) * 0.25;
@@ -402,6 +413,27 @@ mod tests {
         // The far haze is still there, not cut by the reduction.
         let far = (60 * w + 20) as usize;
         assert!(pyr[far][3] > 0.0 && (pyr[far][3] - full[far][3]).abs() < full[far][3] * 0.15);
+    }
+
+    #[test]
+    fn a_one_axis_pyramid_glow_stays_on_its_axis_and_looks_the_same() {
+        // Aspect Ratio at an end: the blur runs along x only, and must stay out of y.
+        let (w, h) = (200u32, 40u32);
+        let mut img = Image::new(w, h);
+        for y in 18..22 {
+            for x in 95..105 {
+                img.set(x, y, [3.0, 3.0, 3.0, 1.0]);
+            }
+        }
+        let sigmas = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        let weights = [octave_weights(6, 0.5, 0.0), octave_weights(6, 0.5, 0.0), octave_weights(6, 0.5, 0.0)];
+        let full = octave_sum(img.clone(), &sigmas, [1.0, 0.0], &weights, f64::INFINITY);
+        let pyr = octave_sum(img, &sigmas, [1.0, 0.0], &weights, PYRAMID_SIGMA);
+        let peak = full.iter().map(|p| p[3]).fold(0.0f32, f32::max);
+        let worst = full.iter().zip(&pyr).map(|(a, b)| (a[3] - b[3]).abs()).fold(0.0f32, f32::max);
+        assert!(worst < peak * 0.03, "the one-axis pyramid glow strays {worst} (peak {peak})");
+        // Rows away from the bright band stay dark: nothing leaked into y.
+        assert!(pyr[(5 * w + 100) as usize][3] < peak * 1e-3);
     }
 
     #[test]
