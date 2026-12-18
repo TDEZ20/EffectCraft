@@ -67,6 +67,13 @@ fn map_id() -> egui::Id {
 
 /// The egui data key (an `egui::Pos2`) of a right-click on the viewer that an overlay sensed:
 /// the viewer opens its context menu there on the next pass.
+/// How near (screen points) a press must land to a text character's pivot X to drag it.
+const CHAR_PIVOT_REACH: f32 = 6.0;
+/// Half the size of a character pivot's X mark on screen: at least this, to stay visible...
+const CHAR_PIVOT_MIN: f32 = 2.0;
+/// ...and at most this, so it never covers much of large text.
+const CHAR_PIVOT_MAX: f32 = 3.5;
+
 pub(crate) const FORWARDED_SECONDARY: &str = "viewer-forwarded-secondary";
 
 /// The egui data key (`(egui::Pos2, egui::Modifiers, u64)`: point, keys, egui pass) of a primary
@@ -651,6 +658,24 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 painter.rect_stroke(hr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);
                 handle_hits.push((l.id, i, hp, handle_cursor(&sq, i)));
                 app.auto.add(&format!("viewer.handle.{}.{i}", l.id.0), hr, "handle");
+            }
+            // Text: a small X where each character turns (Anchor Point Grouping / Grouping
+            // Alignment), so per-character rotation and scale have a visible pivot.
+            if l.props.sub("text").is_some() {
+                let marks = char_pivots_in_comp(ectx, l);
+                let pivots: Vec<[f64; 2]> = marks.iter().map(|(p, _)| *p).collect();
+                // Faint, and sized to the characters on screen (an eighth of a character's
+                // width), between a size that stays visible and one that never crowds big type.
+                let r = CHAR_PIVOT_MAX;
+                for (p, span) in &marks {
+                    let s = map.to_screen(*p);
+                    let r = (span[0] as f32 * map.zoom * 0.125).clamp(CHAR_PIVOT_MIN, CHAR_PIVOT_MAX);
+                    draw_pivot_x(&painter, s, r);
+                }
+                if let (Some(first), Some(last)) = (pivots.first(), pivots.last()) {
+                    let (a, b) = (map.to_screen(*first), map.to_screen(*last));
+                    app.auto.add(&format!("viewer.char_pivots.{}", l.id.0), Rect::from_two_pos(a, b).expand(r + 1.0), "character anchor points");
+                }
             }
             // Anchor point.
             if let Some(tr) = l.transform() {
@@ -1274,6 +1299,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
     let track_hits = std::mem::take(&mut v.track_hits);
     let pin_hits = std::mem::take(&mut v.pin_hits);
     let puppet_layers = std::mem::take(&mut v.puppet_layers);
+    let selected = v.selected.clone();
     let comp = v.comp;
     let vertex_at = |pos: Pos2, tangents: bool| -> Option<VertexHit> {
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
@@ -1306,6 +1332,18 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             }
             Tool::Selection if key_hits.iter().any(|h| h.pos.distance(press) < 6.0) => {
                 ov::begin_key_drag(app, ectx, &key_hits, press, map.to_comp(press), mods.shift).map(Gesture::Overlay)
+            }
+            // A character's pivot X on a selected text layer: drag it to move Grouping Alignment.
+            // A bounding-box handle within reach keeps the press (small text puts its end pivots
+            // on the box's side handles).
+            Tool::Selection | Tool::PanBehind
+                if !handle_hits.iter().any(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0)
+                    && char_pivot_at(ectx, &selected, &map, press, CHAR_PIVOT_REACH).is_some() =>
+            {
+                char_pivot_at(ectx, &selected, &map, press, CHAR_PIVOT_REACH).and_then(|(layer, span, start_align)| {
+                    let l = comp.layer(layer)?;
+                    Some(Gesture::GroupAlign { layer, span, start_align, start: map.to_comp(press), inv: l2c(ectx, l).0.inverse().unwrap_or(Mat3::IDENTITY) })
+                })
             }
             Tool::Selection if vt::guide_at(app, comp, &map, press).is_some() => {
                 vt::guide_at(app, comp, &map, press).map(|(index, vertical)| Gesture::Overlay(ov::Drag::Guide { index, vertical }))
@@ -1581,9 +1619,51 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
+/// Where a camera tool's drag works: its press point (comp px), the point it works about once
+/// known, and the extra view of a multi-view layout it is in (1 to 3; `None` is the main view).
+#[derive(Clone, Copy)]
+struct CameraAt {
+    cursor: [f64; 2],
+    pivot: Option<[f64; 3]>,
+    pane: Option<usize>,
+}
+
+/// A character pivot's X mark: one solid cross (no darker overlap where its arms meet) with a
+/// faint dark rim, so it reads on light and dark type alike. `r` is half its size.
+fn draw_pivot_x(painter: &egui::Painter, c: Pos2, r: f32) {
+    let h = (r * 0.24).max(0.6);
+    // The plus outline, turned 45° into an X.
+    let plus = [(h, r), (h, h), (r, h), (r, -h), (h, -h), (h, -r), (-h, -r), (-h, -h), (-r, -h), (-r, h), (-h, h), (-h, r)];
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let turn = |(x, y): (f32, f32)| c + vec2((x - y) * k, (x + y) * k);
+    let outline: Vec<Pos2> = plus.iter().copied().map(turn).collect();
+    let fill = Color32::from_white_alpha(150);
+    let mut mesh = egui::Mesh::default();
+    // The centre square and four arms, as quads that do not overlap.
+    let quads = [
+        [(h, h), (h, -h), (-h, -h), (-h, h)],
+        [(-h, h), (h, h), (h, r), (-h, r)],
+        [(h, h), (r, h), (r, -h), (h, -h)],
+        [(h, -h), (h, -r), (-h, -r), (-h, -h)],
+        [(-h, -h), (-r, -h), (-r, h), (-h, h)],
+    ];
+    for q in quads {
+        let i = mesh.vertices.len() as u32;
+        for p in q {
+            mesh.colored_vertex(turn(p), fill);
+        }
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
+    }
+    painter.add(egui::Shape::closed_line(outline, Stroke::new(1.0, Color32::from_black_alpha(80))));
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
-/// known, the point it works about. Returns the point the first step found, for the drag to keep.
-fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+/// known, the point it works about. `pane` (1 to 3) is the extra view of a multi-view layout the
+/// drag is in; `None` is the main view. Returns the point the first step found, for the drag to keep.
+fn camera_drag(app: &mut EffectcraftApp, tool: Tool, at: CameraAt, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+    let CameraAt { cursor, pivot, pane } = at;
     let (id, mode) = tool.camera_command()?;
     if d == egui::Vec2::ZERO {
         return None;
@@ -1599,6 +1679,9 @@ fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Op
     params["cursor"] = json!(cursor);
     if let Some(pv) = pivot {
         params["point"] = json!(pv);
+    }
+    if let Some(pane) = pane {
+        params["pane"] = json!(pane);
     }
     match app.session.execute(id, params) {
         // Keep the point the first step found for the rest of the drag.
@@ -1745,8 +1828,19 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
                 }
             }
+            Gesture::GroupAlign { layer, span, start_align, start, inv } => {
+                // The pointer's move in layer space, as a share of the character's (or group's)
+                // width and the font size. Shift keeps it to one axis.
+                let d = one_axis([cpt[0] - start[0], cpt[1] - start[1]], mods.shift);
+                let a = inv.apply(gv2(start[0], start[1]));
+                let b = inv.apply(gv2(start[0] + d[0], start[1] + d[1]));
+                let pct = |dl: f64, s: f64| if s.abs() > 1e-9 { dl / s * 100.0 } else { 0.0 };
+                let value = [start_align[0] + pct(b.x - a.x, span[0]), start_align[1] + pct(b.y - a.y, span[1])];
+                let _ =
+                    app.session.execute("prop.set", json!({"layer": layer.0, "path": "text/moreOptions/groupingAlignment", "value": value, "merge": merge}));
+            }
             Gesture::Camera { tool, cursor, pivot } => {
-                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
+                if let Some(found) = camera_drag(app, tool, CameraAt { cursor, pivot, pane: None }, resp.drag_delta(), zoom, merge) {
                     ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
                 }
             }
@@ -2295,8 +2389,8 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
-    rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, char_pivot_at, char_pivots_in_comp, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis,
+    project_segment, quad_intersects_box, rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};

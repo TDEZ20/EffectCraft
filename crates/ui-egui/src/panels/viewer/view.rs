@@ -105,6 +105,9 @@ pub(super) fn aux_views(
         let label = if comp.has_3d() { super::view3d_label(v) } else { crate::i18n::tr("Active Camera") };
         p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, label, Tokens::ui(11.0), Color32::from_white_alpha(200));
         app.auto.add(&format!("viewer.view.{}", v.id()), r, label);
+        if comp.has_3d() {
+            aux_camera_drag(app, ui, i + 1, r, cr.min, fit);
+        }
         if comp.has_3d()
             && let Some(chosen) = pane_selector(app, ui, i + 1, r, v)
         {
@@ -117,6 +120,36 @@ pub(super) fn aux_views(
         app.ui.status = e.to_string();
     }
     main
+}
+
+/// The orbit, pan and dolly tools in extra view `pane` (1 to 3) of a multi-view layout: they move
+/// that pane's view (or the camera layer, in an Active Camera pane), as in the main view.
+fn aux_camera_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, pane: usize, area: Rect, origin: egui::Pos2, fit: f32) {
+    let tool = app.ui.tool;
+    if !tool.is_camera() {
+        return;
+    }
+    let resp = ui.interact(area, egui::Id::unique(("viewer-aux-drag", pane)), Sense::drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+    }
+    // The drag's press point (comp px), the point it works about once known, and its undo key.
+    let gid = resp.id.with("gesture");
+    if resp.drag_started() {
+        let press = resp.interact_pointer_pos().unwrap_or(area.center());
+        let cursor = [((press.x - origin.x) / fit) as f64, ((press.y - origin.y) / fit) as f64];
+        let merge = format!("viewer-aux-{pane}-{}", ui.input(|i| i.time).to_bits());
+        ui.data_mut(|d| d.insert_temp(gid, (cursor, None::<[f64; 3]>, merge)));
+    }
+    if resp.dragged()
+        && let Some((cursor, pivot, merge)) = ui.data(|d| d.get_temp::<([f64; 2], Option<[f64; 3]>, String)>(gid))
+        && let Some(found) = super::camera_drag(app, tool, super::CameraAt { cursor, pivot, pane: Some(pane) }, resp.drag_delta(), fit, merge.clone())
+    {
+        ui.data_mut(|d| d.insert_temp(gid, (cursor, Some(found), merge)));
+    }
+    if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<([f64; 2], Option<[f64; 3]>, String)>(gid));
+    }
 }
 
 /// The view selector in the top-left corner of pane `pane` (1 to 3) of a multi-view layout, a

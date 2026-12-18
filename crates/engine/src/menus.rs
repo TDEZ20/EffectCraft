@@ -515,9 +515,11 @@ fn effect_categories() -> Vec<MenuNode> {
             shortcut: None,
             alt_shortcuts: vec![],
         });
-        match cats.iter_mut().find(|(c, _)| *c == e.category) {
-            Some((_, v)) => v.push(entry),
-            None => cats.push((e.category, vec![entry])),
+        for cat in crate::effects::listed_categories(e) {
+            match cats.iter_mut().find(|(c, _)| *c == cat) {
+                Some((_, v)) => v.push(entry.clone()),
+                None => cats.push((cat, vec![entry.clone()])),
+            }
         }
     }
     cats.sort_by_key(|c| c.0.to_ascii_lowercase());
@@ -1268,6 +1270,8 @@ Window
   Brushes | window.panel {"panel":"brushes"} | Cmd+9
   Character | window.panel {"panel":"character"} | Cmd+6
   Content-Aware Fill | window.panel {"panel":"contentAwareFill"}
+  Ty's Curves | window.panel {"panel":"easeCurves"}
+  Ty's Tools | window.panel {"panel":"quickTools"}
   Effects & Presets | window.panel {"panel":"effectsPresets"} | Cmd+5
   Essential Graphics | window.panel {"panel":"essentialGraphics"}
   Info | window.panel {"panel":"info"} | Cmd+2

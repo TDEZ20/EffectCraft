@@ -1,7 +1,8 @@
 //! The Advanced 3D rasteriser on wgpu: a render pipeline with a reversed-Z depth buffer
 //! (`Depth32Float`, Greater), the scene's materials, textures, lights and shadow maps in
 //! storage buffers, and `advanced3d.wgsl`'s physically based fragment shader. Opaque triangles
-//! are drawn with depth writes, then the sorted transparent ones blended over (premultiplied).
+//! are drawn with depth writes, then the sorted transparent ones blended over (premultiplied),
+//! then those again writing only the camera depth of their mostly solid fragments.
 //! Colour (`Rgba16Float`) and camera depth (`R32Uint` holding f32 bits) stay on the GPU for `adv3d.wgsl`'s
 //! compute kernels, which run the rest of `effectcraft_render::three_d::adv::render_prepared`:
 //! the 2×2 supersampling resolve, the motion-blur sub-sample average (nearest depth), the
@@ -20,9 +21,9 @@ use crate::context::{Enc, GpuContext, GpuImage};
 
 /// Pipelines (built on first use).
 pub(crate) struct Pipes {
-    /// (opaque, transparent); `None` when the adapter can't rasterise ([`raster_unsupported`]):
-    /// scenes then render on the CPU.
-    raster: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// (opaque, transparent, transparent depth); `None` when the adapter can't rasterise
+    /// ([`raster_unsupported`]): scenes then render on the CPU.
+    raster: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     post: Post,
 }
 
@@ -244,10 +245,16 @@ impl Pipes {
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 3 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 48, shader_location: 4 },
             ];
-            let make = |transparent: bool| {
-                let blend = transparent.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+            // (transparent, depth only): opaque writes colour and depth; transparent blends
+            // colour; transparent depth writes the camera depth of mostly solid fragments.
+            let make = |transparent: bool, depth_only: bool| {
+                let blend = (transparent && !depth_only).then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(if transparent { "advanced 3d transparent" } else { "advanced 3d opaque" }),
+                    label: Some(match (transparent, depth_only) {
+                        (_, true) => "advanced 3d transparent depth",
+                        (true, false) => "advanced 3d transparent",
+                        (false, false) => "advanced 3d opaque",
+                    }),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &module,
@@ -271,14 +278,18 @@ impl Pipes {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
-                        entry_point: Some("fs"),
+                        entry_point: Some(if depth_only { "fs_depth" } else { "fs" }),
                         compilation_options: Default::default(),
                         targets: &[
-                            Some(wgpu::ColorTargetState { format: COLOR, blend, write_mask: wgpu::ColorWrites::ALL }),
+                            Some(wgpu::ColorTargetState {
+                                format: COLOR,
+                                blend,
+                                write_mask: if depth_only { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                            }),
                             Some(wgpu::ColorTargetState {
                                 format: DEPTH_OUT,
                                 blend: None,
-                                write_mask: if transparent { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                                write_mask: if transparent && !depth_only { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                             }),
                         ],
                     }),
@@ -286,9 +297,10 @@ impl Pipes {
                     cache: None,
                 })
             };
-            let opaque = make(false);
-            let transparent = make(true);
-            (bgl, opaque, transparent)
+            let opaque = make(false, false);
+            let transparent = make(true, false);
+            let transparent_depth = make(true, true);
+            (bgl, opaque, transparent, transparent_depth)
         });
         Pipes { raster, post: Post::new(device) }
     }
@@ -448,7 +460,7 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
         return None;
     }
     let p = pipes(g);
-    let Some((bgl, opaque, transparent)) = &p.raster else { return None };
+    let Some((bgl, opaque, transparent, transparent_depth)) = &p.raster else { return None };
     let dev = &g.device;
     let vb: Vec<u8> = s
         .vertices
@@ -525,6 +537,8 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
         }
         if n > s.opaque_count {
             pass.set_pipeline(transparent);
+            pass.draw_indexed(s.opaque_count..n, 0, 0..1);
+            pass.set_pipeline(transparent_depth);
             pass.draw_indexed(s.opaque_count..n, 0, 0..1);
         }
     }

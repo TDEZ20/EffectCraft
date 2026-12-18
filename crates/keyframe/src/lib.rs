@@ -793,5 +793,99 @@ pub fn easy_ease(k: &mut Keyframe, ease_in: bool, ease_out: bool) {
     k.auto_bezier = false;
 }
 
+/// A temporal ease written as a CSS-style cubic Bézier `[x1, y1, x2, y2]`: the curve from (0, 0)
+/// to (1, 1) in (time, progress) space through handles (x1, y1) and (x2, y2). y may leave 0..1
+/// (overshoot); x is clamped to 0..1.
+pub type EaseCurve = [f64; 4];
+
+/// Smallest influence a curve handle is given, so its speed stays finite.
+const MIN_CURVE_INFLUENCE: f64 = 0.001;
+
+/// The value change of segment `s` → `s + 1` per stored ease dimension, as the evaluator
+/// normalises speed by it: the motion-path length for a spatial property, 1 (overall progress)
+/// for paths and gradients, otherwise each dimension's change.
+fn segment_deltas(keys: &[Keyframe], s: usize, spatial: bool) -> Option<(Vec<f64>, f64)> {
+    let (a, b) = (keys.get(s)?, keys.get(s.checked_add(1)?)?);
+    let dur = (secs(b.time) - secs(a.time)).abs();
+    if dur <= 1e-12 || !a.value.interpolates() {
+        return None;
+    }
+    let n = a.value.dims().max(1);
+    let (ca, cb) = (a.value.components(), b.value.components());
+    let d = if spatial && matches!(a.value, Value::Vec2(_) | Value::Vec3(_)) {
+        vec![spatial_segment_length(keys, s); n]
+    } else if ca.is_empty() || ca.len() != cb.len() {
+        vec![1.0; n]
+    } else {
+        (0..n).map(|i| cb.get(i).unwrap_or(&0.0) - ca.get(i).unwrap_or(&0.0)).collect()
+    };
+    Some((d, dur))
+}
+
+/// Shape segment `s` → `s + 1` with `curve`: the outgoing ease of key `s` from the first handle
+/// (when `out`) and the incoming ease of key `s + 1` from the second (when `inn`). A held segment
+/// is left alone. Returns whether anything changed.
+pub fn apply_curve_to_segment(keys: &mut [Keyframe], s: usize, spatial: bool, curve: EaseCurve, out: bool, inn: bool) -> bool {
+    let Some((deltas, dur)) = segment_deltas(keys, s, spatial) else { return false };
+    if keys[s].out_interp == Interp::Hold {
+        return false;
+    }
+    let [x1, y1, x2, y2] = curve;
+    let mut changed = false;
+    if out {
+        let inf = x1.clamp(MIN_CURVE_INFLUENCE, 1.0);
+        let k = &mut keys[s];
+        k.out_interp = Interp::Bezier;
+        k.out_ease = deltas.iter().map(|d| Ease { speed: y1 / inf * d / dur, influence: inf }).collect();
+        k.auto_bezier = false;
+        changed = true;
+    }
+    if inn {
+        let inf = (1.0 - x2).clamp(MIN_CURVE_INFLUENCE, 1.0);
+        let k = &mut keys[s + 1];
+        k.in_interp = Interp::Bezier;
+        k.in_ease = deltas.iter().map(|d| Ease { speed: (1.0 - y2) / inf * d / dur, influence: inf }).collect();
+        k.auto_bezier = false;
+        changed = true;
+    }
+    changed
+}
+
+/// The ease of segment `s` → `s + 1` as a cubic Bézier (see [`EaseCurve`]), read from its
+/// dimension that changes most. None for a held or unchanging segment.
+pub fn segment_curve(keys: &[Keyframe], s: usize, spatial: bool) -> Option<EaseCurve> {
+    let (deltas, dur) = segment_deltas(keys, s, spatial)?;
+    let (d, delta) = deltas.iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
+    if delta.abs() <= 1e-12 {
+        return None;
+    }
+    let is_spatial = spatial && matches!(keys[s].value, Value::Vec2(_) | Value::Vec3(_));
+    let eo = side_ease(keys, s, d, is_spatial, true)?;
+    let ei = side_ease(keys, s + 1, d, is_spatial, false)?;
+    let norm = |e: &Ease| e.speed * dur / delta;
+    let (i0, i1) = (eo.influence.clamp(0.0, 1.0), ei.influence.clamp(0.0, 1.0));
+    Some([i0, norm(&eo) * i0, 1.0 - i1, 1.0 - norm(&ei) * i1])
+}
+
+/// Parse a curve from text: `cubic-bezier(x1, y1, x2, y2)` or four numbers separated by commas
+/// or spaces, as copied from a web page or another app.
+pub fn parse_curve(text: &str) -> Option<EaseCurve> {
+    let t = text.trim();
+    let inner = t.strip_prefix("cubic-bezier").map(|r| r.trim().trim_start_matches('(').trim_end_matches(';').trim_end_matches(')')).unwrap_or(t);
+    let nums: Vec<f64> = inner.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).map(str::parse).collect::<Result<_, _>>().ok()?;
+    let c: EaseCurve = nums.try_into().ok()?;
+    c.iter().all(|v| v.is_finite()).then_some([c[0].clamp(0.0, 1.0), c[1], c[2].clamp(0.0, 1.0), c[3]])
+}
+
+/// A curve as CSS `cubic-bezier(...)` text.
+pub fn format_curve(c: EaseCurve) -> String {
+    let f = |v: f64| {
+        let s = format!("{:.3}", v);
+        let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+        if s == "-0" { "0".to_string() } else { s }
+    };
+    format!("cubic-bezier({}, {}, {}, {})", f(c[0]), f(c[1]), f(c[2]), f(c[3]))
+}
+
 #[cfg(test)]
 mod tests;

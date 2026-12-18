@@ -796,8 +796,25 @@ fn item_menu(
             }
         }
     });
-    // Footage: the File menu's footage commands (Interpret Footage, Replace Footage…).
+    // Footage: the File menu's footage commands (Interpret Footage, Replace Footage…), led by the
+    // ways to find a missing file.
     if footage {
+        if matches!(&it.kind, ItemKind::Footage(f) if f.missing) {
+            ui.separator();
+            // Replace Footage on a missing file also relinks the others that moved with it.
+            let locate = ui.button(crate::i18n::tr("Locate Missing File…"));
+            app.auto.add("project.context.locateMissing", locate.rect, "Locate Missing File…");
+            if locate.clicked() {
+                actions.push(("file.replaceFootage".into(), json!({})));
+                ui.close();
+            }
+            let search = ui.button(crate::i18n::tr("Search a Folder for Missing Files…"));
+            app.auto.add("project.context.relinkMissing", search.rect, "Search a Folder for Missing Files…");
+            if search.clicked() {
+                actions.push(("file.relinkFootage".into(), json!({})));
+                ui.close();
+            }
+        }
         let mut chosen = None;
         crate::menus::submenu_at(app, ui, &["File", "Interpret Footage"], &mut chosen);
         crate::menus::submenu_at(app, ui, &["File", "Replace Footage"], &mut chosen);
@@ -1293,6 +1310,29 @@ fn label_swatch(
 /// with selection, Shift/Cmd ranges, keyboard navigation, inline rename, drag-and-drop move,
 /// marquee selection and context menus. Only the rows in view are drawn. File commands are queued
 /// and run through [`crate::menus::invoke`] at the end, with failures shown in `app.ui.status`.
+/// With footage missing, a button under the search field that searches the folders the user
+/// chooses (and their subfolders) for the missing files; returns where it ends.
+fn missing_banner(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p: &egui::Painter, at: egui::Pos2, width: f32) -> Option<f32> {
+    let t = app.tokens;
+    let n = app.session.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if f.missing)).count();
+    if n == 0 {
+        return None;
+    }
+    let r = Rect::from_min_size(at, vec2(width.max(40.0), 22.0));
+    let label = if n == 1 { crate::i18n::tr("1 missing file — Relink…").to_owned() } else { crate::i18n::tr_args("{} missing files — Relink…", &[&n]) };
+    let resp = widgets::text_button(ui, r, &label, false, &t, egui::Id::unique("project-missing"))
+        .on_hover_text(crate::i18n::tr("Choose the folders to search (Cmd-click for several): only those and the folders inside them are searched, and each missing file found by name is relinked"));
+    // A warning stripe before the label (the text says it too).
+    p.rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 2.0, t.warning);
+    app.auto.add("project.missingBanner", r, &label);
+    if resp.clicked()
+        && let Err(e) = crate::menus::invoke(app, ctx, "file.relinkFootage", json!({}))
+    {
+        app.ui.status = e.to_string();
+    }
+    Some(r.max.y)
+}
+
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let p = ui.painter().clone();
@@ -1325,8 +1365,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     widgets::search_field(ui, sr, &mut q, crate::i18n::tr("Search project"), &t);
     app.ui.project_search = q;
     app.auto.add("project.search", sr, "Search");
+    let below = missing_banner(app, ui, &ctx, &p, pos2(sr.min.x, sr.max.y + 4.0), rect.width() - 16.0).unwrap_or(sr.max.y);
     // Column header: Name, Label, then the visible optional columns.
-    let hdr = Rect::from_min_size(pos2(rect.min.x, sr.max.y + 6.0), vec2(rect.width(), 20.0));
+    let hdr = Rect::from_min_size(pos2(rect.min.x, below + 6.0), vec2(rect.width(), 20.0));
     p.line_segment([hdr.left_bottom(), hdr.right_bottom()], Stroke::new(1.0, t.separator));
     // Rows and columns stay clear of the scroll bar. (By last frame's overflow: the rows are
     // listed below, and how many there are does not depend on the width.)

@@ -119,8 +119,12 @@ fn missing_footage_marks_project_timeline_and_viewer_and_clears_after_recovery()
     assert!(h.state().auto.find(&format!("project.item.{}.problem", clip.0)).unwrap().label.contains("Missing footage"));
     assert_eq!(h.state().auto.query("timeline.layer.").iter().filter(|e| e.id.ends_with(".problem")).count(), 1);
     assert!(!h.state().auto.query("viewer.footageProblem.").is_empty());
+    // The Project panel offers to relink it, and says how many files are missing.
+    let banner = h.state().auto.find("project.missingBanner").expect("a relink button for the missing file").clone();
+    assert!(banner.label.contains("1 missing file"), "{banner:?}");
     set_missing(&mut h, false);
     h.run_steps(2);
+    assert!(h.state().auto.find("project.missingBanner").is_none(), "nothing missing: no button");
     assert!(h.state().auto.find(&format!("project.item.{}.problem", clip.0)).is_none());
     assert!(h.state().auto.query("timeline.layer.").iter().all(|e| !e.id.ends_with(".problem")));
     assert!(h.state().auto.query("viewer.footageProblem.").is_empty());

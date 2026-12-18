@@ -455,6 +455,22 @@ fn shadow_only_amount(unlit: bool, normal: vec3<f32>, front: bool, pos: vec3<f32
 
 @fragment
 fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    return shade_fragment(i, front);
+}
+
+// The transparent triangles again, writing only camera depth where a fragment is mostly solid
+// (alpha ≥ 0.5, the CPU's `TRANSPARENT_DEPTH_ALPHA`), so depth of field focuses on cut-outs,
+// text and layers under 100% opacity. Drawn back to front: the nearest such fragment wins.
+@fragment
+fn fs_depth(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    let out = shade_fragment(i, front);
+    if (out.color.a < 0.5) {
+        discard;
+    }
+    return out;
+}
+
+fn shade_fragment(i: VOut, front: bool) -> FOut {
     let mb = i.material * MAT_STRIDE;
     let m0 = materials[mb];
     let m1 = materials[mb + 1u];

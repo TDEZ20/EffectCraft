@@ -70,6 +70,7 @@ mod textfx;
 mod time_fx;
 mod transition;
 mod transition2;
+mod tys;
 pub mod util;
 mod utility;
 mod utility2;
@@ -743,6 +744,7 @@ pub fn registry() -> &'static [EffectSpec] {
     R.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(misc::specs());
+        v.extend(tys::specs());
         v.extend(color_fx::specs());
         v.extend(generate::specs());
         v.extend(distort::specs());
@@ -818,9 +820,23 @@ pub fn all() -> Vec<&'static EffectSpec> {
     v
 }
 
-/// Effects & Presets categories: [`CATEGORIES`] then the plug-ins' own, alphabetically.
+/// A folder that collects Ty's own effects, which also stay in their usual category.
+pub const TYS_PRESETS: &str = "Ty's Presets";
+
+/// Every category an effect is listed under: its own, and [`TYS_PRESETS`] for Ty's effects.
+pub fn listed_categories(spec: &EffectSpec) -> Vec<&'static str> {
+    let mut v = vec![spec.category];
+    if spec.id.starts_with("ec.tys.") {
+        v.push(TYS_PRESETS);
+    }
+    v
+}
+
+/// Effects & Presets categories: [`CATEGORIES`], [`TYS_PRESETS`], then the plug-ins' own,
+/// alphabetically.
 pub fn categories() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = CATEGORIES.to_vec();
+    v.push(TYS_PRESETS);
     let mut extra: Vec<&'static str> = plugin::plugins().iter().map(|s| s.category).filter(|c| !CATEGORIES.contains(c)).collect();
     extra.sort_unstable();
     extra.dedup();
@@ -1236,6 +1252,8 @@ pub const READS_COMP_SCENE: &[&str] = &[
 /// parameters). The renderer's layer cache folds the layer time into the key for these.
 /// The `time_dependence_is_declared` test checks the list against every registered effect.
 pub const TIME_DEPENDENT: &[&str] = &[
+    // Ty's Shake moves with time.
+    "ec.tys.shake",
     "ec.distort.wavewarp",
     // Paint Beads' beads wobble with time.
     "ec.generate.ccgluegun",

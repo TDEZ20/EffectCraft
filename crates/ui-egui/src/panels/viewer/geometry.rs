@@ -138,6 +138,17 @@ pub(crate) fn layer_outline(ctx: &EvalCtx, layer: &Layer) -> Vec<[f64; 2]> {
     project_clipped(&l2c(ctx, layer).0, &box_corners(b))
 }
 
+/// The text layer among `selected` whose character pivot (see [`char_pivots_in_comp`]) is within
+/// `reach` screen points of `press`, as the drag that moves Grouping Alignment: the layer, the
+/// pivot's alignment span, and the alignment as the drag starts.
+pub(super) fn char_pivot_at(ctx: &EvalCtx, selected: &[LayerId], map: &super::ViewerMap, press: Pos2, reach: f32) -> Option<(LayerId, [f64; 2], [f64; 2])> {
+    ctx.comp.layers.iter().filter(|l| selected.contains(&l.id) && !l.switches.locked && l.is_active_at(ctx.time)).find_map(|l| {
+        let more = l.props.group("text/moreOptions")?;
+        let (_, span) = char_pivots_in_comp(ctx, l).into_iter().find(|(p, _)| map.to_screen(*p).distance(press) <= reach)?;
+        Some((l.id, span, ctx.v2(l, more, "groupingAlignment", [0.0; 2])))
+    })
+}
+
 /// Where a layer's anchor point shows in the viewer (comp pixels), through the current 3D view for
 /// a 3D layer. None without a transform, or when it is at or behind the camera.
 pub(super) fn anchor_in_comp(ctx: &EvalCtx, layer: &Layer) -> Option<[f64; 2]> {
@@ -148,6 +159,27 @@ pub(super) fn anchor_in_comp(ctx: &EvalCtx, layer: &Layer) -> Option<[f64; 2]> {
         return project_segment(&pc, p, p).map(|[q, _]| q);
     }
     Some([p.x, p.y])
+}
+
+/// Where each character of a text layer turns and scales about (its anchor point, placed by
+/// More Options ▸ Anchor Point Grouping and Grouping Alignment), in comp pixels, through the
+/// current 3D view for a 3D layer, each with the layer-space distance 100% of Grouping Alignment
+/// moves it. Characters at or behind the camera are left out.
+pub(super) fn char_pivots_in_comp(ctx: &EvalCtx, layer: &Layer) -> Vec<([f64; 2], [f64; 2])> {
+    let Some(geom) = effectcraft_engine::render::text::text_geom(ctx, layer) else { return vec![] };
+    let w = ctx.world_matrix(layer);
+    let pc = layer.is_3d().then(|| cam_state(ctx).projection(ctx.comp.width as f64, ctx.comp.height as f64));
+    geom.glyphs
+        .iter()
+        .filter_map(|g| {
+            let p = w.apply(g.m.apply(g.xf.anchor.into()));
+            let q = match &pc {
+                Some(pc) => project_segment(pc, p, p).map(|[q, _]| q)?,
+                None => [p.x, p.y],
+            };
+            Some((q, g.align_span))
+        })
+        .collect()
 }
 
 /// −1 when a layer's Rotation turns it counter-clockwise on screen, its parent being flipped.
