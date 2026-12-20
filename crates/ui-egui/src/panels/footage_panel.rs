@@ -1,11 +1,11 @@
-//! The Footage panel (double-click footage in the Project panel): the source on its own time
+//! The Footage panel (double-click footage in the Project panel, or drag it here): the source on its own time
 //! ruler, play / pause, In and Out marks, and the Edit Target buttons — Overlay Edit and Ripple
 //! Insert Edit — that cut the marked range into the active composition at its current time.
 //! Time, marks and edits run `footage.*` commands (state in `EditorState::footage_panel`);
-//! the Play/Pause flag is local egui state.
+//! playback (its clock and its sound) is [`FootagePlay`] on the app.
 
 use crate::i18n::{tr, tr_args};
-use effectcraft_engine::project::{FootageKind, ItemKind};
+use effectcraft_engine::project::{Footage, FootageKind, ItemId, ItemKind};
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -14,17 +14,93 @@ use super::panel_kit as kit;
 use crate::EffectcraftApp;
 use crate::theme::Tokens;
 
+/// The Footage panel playing: from `from` (source time) at UI time `wall`, looping over the
+/// In/Out range, with the source's own sound when it has audio and an output opens (its clock
+/// then drives the panel's time).
+pub struct FootagePlay {
+    item: ItemId,
+    from: Tick,
+    wall: f64,
+    range: (Tick, Tick),
+    audio: Option<crate::audio::AudioPlayback>,
+}
+
+impl FootagePlay {
+    /// Source time now: the audio clock while it plays, else the UI clock since `wall`, looped
+    /// over the range (time is kept unsnapped, so playback advances whatever the frame rate).
+    fn time(&self, now: f64) -> Tick {
+        let (a, b) = self.range;
+        if let Some(au) = &self.audio
+            && !au.finished()
+        {
+            return au.clock_time().max(a).min(b);
+        }
+        let len = (b - a).seconds().max(1e-6);
+        let t = (self.from - a).seconds() + (now - self.wall).max(0.0);
+        a + Tick::from_seconds_f64(t.rem_euclid(len))
+    }
+}
+
+/// Start the Footage panel playing `item` from `from` over `range`, with its sound when it has
+/// audio. The composition preview stops: one thing plays at a time.
+fn start_play(app: &mut EffectcraftApp, item: ItemId, f: Option<&Footage>, from: Tick, range: (Tick, Tick), now: f64) {
+    app.footage_play = None;
+    if app.playback.playing {
+        app.stop();
+    }
+    let (a, b) = range;
+    let from = if from < a || from >= b { a } else { from };
+    let audio = f.filter(|f| f.has_audio && !f.missing).and_then(|_| {
+        let out = crate::audio::AudioOutput::from_prefs(&app.session.prefs);
+        let dev = app.hooks.audio_device.as_ref().and_then(|mk| mk(&out))?;
+        let mix = app.session.prefs.audio.preview_sample_rate;
+        crate::audio::AudioPlayback::start(dev, app.render_source(), item, from, a, b, true, mix).map_err(|e| log::warn!("footage audio: {e}")).ok()
+    });
+    app.footage_play = Some(FootagePlay { item, from, wall: now, range, audio });
+}
+
 /// The Footage panel for the item opened into it: the frame at the panel's current time (cached
 /// per item, time and session revision), a ruler with the in/out span and CTI that scrubs on click
 /// or drag, Play/Pause, set In/Out, and Ripple Insert / Overlay Edit into the active comp. A solid
-/// shows its colour, footage without video says so, and an empty panel explains how to open one.
-/// Time changes run `footage.*` commands; the panel's Play/Pause flag is local egui state.
+/// shows its colour, audio-only footage its waveform, footage with neither says so, and an empty
+/// panel explains how to open one. Time changes run `footage.*` commands; Play plays the source
+/// with its sound ([`FootagePlay`]).
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    show_view(app, ui, rect);
+    accept_drop(app, ui, rect);
+}
+
+/// A footage item or solid dragged from the Project panel opens here when dropped on the panel
+/// (as double-clicking it does); the panel is outlined while it would take the drop.
+fn accept_drop(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect) {
+    let ctx = ui.ctx().clone();
+    let Some(payload) = egui::DragAndDrop::payload::<super::DragPayload>(&ctx) else { return };
+    let super::DragPayload::Item(id) = *payload else { return };
+    let opens = match app.session.project.item(ItemId(id)).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => f.kind != FootageKind::Data,
+        Some(ItemKind::Solid(_)) => true,
+        _ => false,
+    };
+    if !opens || !ui.rect_contains_pointer(rect) {
+        return;
+    }
+    ui.painter().with_clip_rect(rect).rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(2.0, app.tokens.accent), egui::StrokeKind::Inside);
+    if ctx.input(|i| i.pointer.any_released()) {
+        egui::DragAndDrop::clear_payload(&ctx);
+        if let Err(e) = crate::menus::invoke(app, &ctx, "footage.open", json!({"item": id})) {
+            app.ui.status = e;
+        }
+    }
+}
+
+/// The panel's contents for the item opened into it (see [`show`]).
+fn show_view(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0.0, t.pasteboard);
     let Some(view) = app.session.state.footage_panel.clone() else {
+        app.footage_play = None;
         // Wrapped to the panel, so a narrow panel breaks the hint into lines instead of clipping it.
         let hint = tr("Double-click footage in the Project panel to open it here");
         let mut job = egui::text::LayoutJob::simple(hint.to_owned(), Tokens::ui(12.0), t.text_faint, (rect.width() - 20.0).max(40.0));
@@ -36,8 +112,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let Some(item) = app.session.project.item(view.item).cloned() else {
         app.session.state.footage_panel = None;
+        app.footage_play = None;
         return;
     };
+    // Another item opened: what was playing stops.
+    if app.footage_play.as_ref().is_some_and(|fp| fp.item != view.item) {
+        app.footage_play = None;
+    }
     let footage = match &item.kind {
         ItemKind::Footage(f) => Some(f.clone()),
         _ => None,
@@ -84,6 +165,21 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     } else if let ItemKind::Solid(so) = &item.kind {
         let c = so.color;
         p.rect_filled(area.shrink(20.0), 0.0, Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8));
+    } else if footage.as_ref().is_some_and(|f| f.has_audio && !f.missing) {
+        // Audio only: its waveform, the playhead over it.
+        let wr = area.shrink2(vec2(10.0, 16.0));
+        p.rect_filled(wr, 2.0, t.tl_bg);
+        match super::waveform::summary(app, &ctx, view.item) {
+            Some(s) => {
+                super::waveform::draw_source(&p, wr, &s, dur.seconds(), t.accent);
+                let x = wr.min.x + (view.time.seconds() / dur.seconds().max(1e-9)) as f32 * wr.width();
+                p.line_segment([pos2(x, wr.min.y), pos2(x, wr.max.y)], Stroke::new(1.5, t.cti));
+            }
+            None => {
+                p.text(wr.center(), Align2::CENTER_CENTER, tr("Building waveform…"), Tokens::ui(12.0), t.text_faint);
+            }
+        }
+        app.auto.add("footage.waveform", wr, &tr_args("Audio waveform: {}", &[&item.name]));
     } else {
         p.text(area.center(), Align2::CENTER_CENTER, tr("No video"), Tokens::ui(12.0), t.text_faint);
     }
@@ -100,6 +196,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         k += step;
     }
     let (a, b) = (view.in_point.unwrap_or(Tick::ZERO), view.out_point.unwrap_or(dur));
+    let now = ctx.input(|i| i.time);
+    // The In/Out range moved while playing: play on over the new one from here.
+    if app.footage_play.as_ref().is_some_and(|fp| fp.range != (a, b)) {
+        start_play(app, view.item, footage.as_ref(), view.time, (a, b), now);
+    }
     p.rect_filled(Rect::from_min_max(pos2(x_of(a), ruler.max.y - 4.0), pos2(x_of(b), ruler.max.y)), 0.0, t.work_area);
     let cx = x_of(view.time);
     p.line_segment([pos2(cx, ruler.min.y), pos2(cx, ruler.max.y)], Stroke::new(1.5, t.cti));
@@ -110,15 +211,19 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     {
         let s = ((pt.x - ruler.min.x) / ruler.width()).clamp(0.0, 1.0) as f64 * dur.seconds();
         kit::exec(app, "footage.setTime", json!({"time": s}));
+        // Scrubbing while playing plays on from the new time.
+        if app.footage_play.is_some() {
+            start_play(app, view.item, footage.as_ref(), Tick::from_seconds_f64(s), (a, b), now);
+        }
     }
-    // Playback.
-    let play_id = egui::Id::unique("footage-playing");
-    let playing: bool = ctx.data(|d| d.get_temp(play_id).unwrap_or(false));
-    if playing {
-        let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
-        let next = view.time.seconds() + dt;
-        let next = if next >= dur.seconds() - fr.frame_duration().seconds() { 0.0 } else { next };
-        let _ = app.session.execute("footage.setTime", json!({"time": next}));
+    // Playback: the panel shows the frame at the play clock.
+    let playing = app.footage_play.is_some();
+    if let Some(fp) = &mut app.footage_play {
+        if let Some(au) = &mut fp.audio {
+            au.pump();
+        }
+        let tt = fp.time(now);
+        let _ = app.session.execute("footage.setTime", json!({"time": tt.seconds()}));
         ctx.request_repaint();
     }
     // Controls.
@@ -133,7 +238,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     );
     x += 92.0;
     if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(54.0, 20.0)), "footage.play", if playing { "Pause" } else { "Play" }, false) {
-        ctx.data_mut(|d| d.insert_temp(play_id, !playing));
+        if playing {
+            app.footage_play = None;
+        } else {
+            start_play(app, view.item, footage.as_ref(), view.time, (a, b), now);
+        }
     }
     x += 60.0;
     if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(28.0, 20.0)), "footage.setIn", "{", false) {
@@ -158,5 +267,28 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if kit::button(app, ui, Rect::from_min_size(pos2(bx + 116.0, ey), vec2(110.0, 20.0)), "footage.overlayEdit", "Overlay Edit", true) && comp_ok {
         kit::exec(app, "footage.overlayEdit", json!({}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Play advances in steps shorter than a frame (a 60 Hz UI over 24 fps footage): time was
+    /// snapped back to the same frame every step, so the panel never played. It also loops over
+    /// the In/Out range.
+    #[test]
+    fn play_advances_by_less_than_a_frame_and_loops_over_the_range() {
+        let (a, b) = (Tick::from_seconds_f64(1.0), Tick::from_seconds_f64(2.0));
+        let fp = FootagePlay { item: ItemId(1), from: a, wall: 100.0, range: (a, b), audio: None };
+        let step = 1.0 / 60.0;
+        let mut last = fp.time(100.0);
+        for k in 1..30 {
+            let now = fp.time(100.0 + k as f64 * step);
+            assert!(now > last, "step {k}: {} after {}", now.seconds(), last.seconds());
+            last = now;
+        }
+        let looped = fp.time(101.25);
+        assert!(looped >= a && looped < Tick::from_seconds_f64(1.5), "past the Out point it starts over at the In point: {}", looped.seconds());
     }
 }

@@ -110,6 +110,29 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     None
 }
 
+/// A source's whole waveform over `r` (the Footage panel): `dur` seconds of `s` across its width,
+/// left channel in the top half, right in the bottom, each column the min/max of its bins.
+pub fn draw_source(p: &Painter, r: Rect, s: &Summary, dur: f64, color: Color32) {
+    let n = s.peaks.len();
+    if n == 0 || dur <= 0.0 || r.width() < 1.0 {
+        return;
+    }
+    let cols = r.width().floor() as usize;
+    let lanes = [(r.min.y, r.center().y), (r.center().y, r.max.y)];
+    for c in 0..cols {
+        let bin = |k: usize| ((k as f64 / cols as f64 * dur * s.bins_per_sec as f64) as usize).min(n);
+        let (ba, bb) = (bin(c), bin(c + 1).max(bin(c) + 1).min(n));
+        let Some(bins) = s.peaks.get(ba..bb) else { continue };
+        let x = r.min.x + c as f32 + 0.5;
+        for (ch, (top, bottom)) in lanes.into_iter().enumerate() {
+            let lo = bins.iter().fold(0.0f32, |m, b| m.min(b[ch * 2])).max(-1.0);
+            let hi = bins.iter().fold(0.0f32, |m, b| m.max(b[ch * 2 + 1])).min(1.0);
+            let (mid, half) = ((top + bottom) * 0.5, (bottom - top) * 0.5);
+            p.line_segment([pos2(x, mid - hi * half), pos2(x, mid - lo * half + 0.5)], Stroke::new(1.0, color));
+        }
+    }
+}
+
 /// Left/right gain of `layer`'s Audio Levels (`levels`, dB) at comp time `t`; unity without the
 /// property. Keyframes are in layer time, so they are read at the layer time of `t` (start
 /// offset and stretch), as the mix reads them. A reversed layer (negative stretch) is still

@@ -450,9 +450,7 @@ fn feed_block(state: &Mutex<Feeder>, comp: ItemId, feed: &AudioFeed, span: &Play
         block = Some(if timeline.normal() {
             mix_block(&src, comp, timeline.time(cursor), n, timeline.rate(), mix)
         } else {
-            timeline.mix(cursor, n, mix, |t, frames| {
-                effectcraft_engine::render::audio::mix_comp(&src.project, src.footage.as_ref(), src.expr.as_deref(), comp, t, frames, mix)
-            })
+            timeline.mix(cursor, n, mix, |t, frames| mix_source(&src, comp, t, frames, mix))
         });
         cursor += n as i64;
     }
@@ -467,11 +465,22 @@ fn feed_block(state: &Mutex<Feeder>, comp: ItemId, feed: &AudioFeed, span: &Play
     s.cursor = cursor;
 }
 
+/// `frames` stereo frames at `rate` from time `t` of `item`: a composition's mix, or a footage
+/// item's own audio from source time `t` (the Footage panel plays a file on its own); silence
+/// where the source has none.
+fn mix_source(src: &RenderSource, item: ItemId, t: Tick, frames: usize, rate: u32) -> Vec<f32> {
+    if let Some(ItemKind::Footage(f)) = src.project.item(item).map(|i| &i.kind) {
+        let mut buf = if f.has_audio && !f.missing { src.footage.audio(item, f, t, frames, rate).unwrap_or_default() } else { vec![] };
+        buf.resize(frames * 2, 0.0);
+        return buf;
+    }
+    effectcraft_engine::render::audio::mix_comp(&src.project, src.footage.as_ref(), src.expr.as_deref(), item, t, frames, rate)
+}
+
 /// `n` stereo frames of `comp`'s mix from comp time `t` at the device `rate`, mixed at `mix` Hz
 /// (resampled when they differ).
 fn mix_block(src: &RenderSource, comp: ItemId, t: Tick, n: usize, rate: u32, mix: u32) -> Vec<f32> {
-    let render =
-        |frames: usize, at: u32| effectcraft_engine::render::audio::mix_comp(&src.project, src.footage.as_ref(), src.expr.as_deref(), comp, t, frames, at);
+    let render = |frames: usize, at: u32| mix_source(src, comp, t, frames, at);
     if mix == rate {
         return render(n, rate);
     }
@@ -733,6 +742,61 @@ mod tests {
         let mut out = [0.0f32; 8];
         playback.feed.pull(&mut out);
         assert_eq!(out, [0.5; 8]);
+        playback.stop();
+    }
+
+    /// The Footage panel plays a file on its own: a footage item (not in any composition) plays
+    /// its own audio.
+    #[test]
+    fn a_footage_item_plays_its_own_audio() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::{Footage, FootageKind, ItemKind, Project};
+        use effectcraft_engine::render::FootageSource;
+        use effectcraft_engine::render::cache::LayerCache;
+        use std::time::{Duration, Instant};
+
+        struct Steady;
+        impl FootageSource for Steady {
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<effectcraft_engine::raster::Image>> {
+                None
+            }
+            fn audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
+                Some(vec![0.5; frames * 2])
+            }
+        }
+        struct Device;
+        impl AudioDevice for Device {
+            fn sample_rate(&self) -> u32 {
+                48000
+            }
+            fn start(&mut self, _: Arc<AudioFeed>) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        let mut p = Project::default();
+        let footage =
+            Footage { path: "song.mp3".into(), kind: FootageKind::Audio, duration: Tick::from_seconds_f64(5.0), has_audio: true, ..Default::default() };
+        let item = p.add_item("song.mp3", Label::SeaFoam, None, ItemKind::Footage(footage));
+        let src = RenderSource {
+            project: Arc::new(p),
+            footage: Arc::new(Steady),
+            expr: None,
+            layer_cache: Arc::new(LayerCache::default()),
+            gpu: None,
+            gpu_display: false,
+            disk: None,
+        };
+        let mut playback =
+            AudioPlayback::start(Box::new(Device), src, item, Tick::ZERO, Tick::ZERO, Tick::from_seconds_f64(5.0), true, 0).expect("the footage plays");
+        let t = Instant::now();
+        while playback.feed.queued_frames() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(30), "the feeder never delivered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut out = [0.0f32; 8];
+        playback.feed.pull(&mut out);
+        assert!(out.iter().all(|&v| v > 0.0), "the file's own sound: {out:?}");
         playback.stop();
     }
 

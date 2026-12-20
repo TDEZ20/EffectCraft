@@ -503,6 +503,8 @@ pub struct EffectcraftApp {
     pub audio: Option<audio::AudioPlayback>,
     /// Audio scrubbing's open output (Ctrl/Cmd-drag the current time, `playback.scrubAudio`).
     pub scrub: Option<audio::AudioScrub>,
+    /// The Footage panel's playback (its clock, and its sound while it plays).
+    pub footage_play: Option<panels::footage_panel::FootagePlay>,
     pub(crate) updates_rt: updates_ui::Runtime,
     /// The framework dialogs (the update dialogs), run once per pass after EffectCraft's own UI.
     pub framework_dialogs: craft_ui::dialog::DialogHost,

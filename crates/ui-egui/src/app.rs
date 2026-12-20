@@ -128,6 +128,7 @@ impl EffectcraftApp {
             integrated_titlebar: false,
             audio: None,
             scrub: None,
+            footage_play: None,
             meter: Default::default(),
             expression_diagnostics: Default::default(),
             waveforms: Default::default(),
