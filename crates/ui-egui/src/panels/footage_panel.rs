@@ -23,6 +23,8 @@ pub struct FootagePlay {
     wall: f64,
     range: (Tick, Tick),
     audio: Option<crate::audio::AudioPlayback>,
+    /// The UI pass that last drew the panel ([`upkeep`] stops play once it stops drawing).
+    seen: u64,
 }
 
 impl FootagePlay {
@@ -56,7 +58,37 @@ fn start_play(app: &mut EffectcraftApp, item: ItemId, f: Option<&Footage>, from:
         let mix = app.session.prefs.audio.preview_sample_rate;
         crate::audio::AudioPlayback::start(dev, app.render_source(), item, from, a, b, true, mix).map_err(|e| log::warn!("footage audio: {e}")).ok()
     });
-    app.footage_play = Some(FootagePlay { item, from, wall: now, range, audio });
+    app.footage_play = Some(FootagePlay { item, from, wall: now, range, audio, seen: app.ui_pass_seq });
+}
+
+/// `footage.play`: play (`on` true), pause (false) or toggle (`None`) the item open in the
+/// panel, from its time over its In/Out range.
+pub fn set_playing(app: &mut EffectcraftApp, on: Option<bool>, now: f64) -> Result<serde_json::Value, String> {
+    let playing = app.footage_play.is_some();
+    if !on.unwrap_or(!playing) {
+        app.footage_play = None;
+    } else if !playing {
+        let view = app.session.state.footage_panel.clone().ok_or("open footage in the Footage panel first")?;
+        let item = app.session.project.item(view.item).ok_or("the footage in the Footage panel is gone")?;
+        let footage = match &item.kind {
+            ItemKind::Footage(f) => Some(f.clone()),
+            _ => None,
+        };
+        let dur = footage.as_ref().filter(|f| f.kind != FootageKind::Still && f.duration > Tick::ZERO).map_or(Tick::from_seconds_f64(10.0), |f| f.duration);
+        let range = (view.in_point.unwrap_or(Tick::ZERO), view.out_point.unwrap_or(dur));
+        start_play(app, view.item, footage.as_ref(), view.time, range, now);
+        app.show_panel(crate::dock::PanelKind::Footage);
+    }
+    Ok(serde_json::json!({"playing": app.footage_play.is_some()}))
+}
+
+/// End of a UI pass: Footage playback stops when the panel was not drawn in the last pass
+/// (hidden behind another tab or closed) or the composition preview plays.
+pub fn upkeep(app: &mut EffectcraftApp) {
+    let stale = app.footage_play.as_ref().is_some_and(|fp| fp.seen.saturating_add(1) < app.ui_pass_seq);
+    if stale || app.playback.playing {
+        app.footage_play = None;
+    }
 }
 
 /// The Footage panel for the item opened into it: the frame at the panel's current time (cached
@@ -218,7 +250,9 @@ fn show_view(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     // Playback: the panel shows the frame at the play clock.
     let playing = app.footage_play.is_some();
+    let pass = app.ui_pass_seq;
     if let Some(fp) = &mut app.footage_play {
+        fp.seen = pass;
         if let Some(au) = &mut fp.audio {
             au.pump();
         }
@@ -237,12 +271,10 @@ fn show_view(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         t.timecode,
     );
     x += 92.0;
-    if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(54.0, 20.0)), "footage.play", if playing { "Pause" } else { "Play" }, false) {
-        if playing {
-            app.footage_play = None;
-        } else {
-            start_play(app, view.item, footage.as_ref(), view.time, (a, b), now);
-        }
+    if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(54.0, 20.0)), "footage.play", if playing { "Pause" } else { "Play" }, false)
+        && let Err(e) = crate::menus::invoke(app, &ctx, "footage.play", json!({}))
+    {
+        app.ui.status = e;
     }
     x += 60.0;
     if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(28.0, 20.0)), "footage.setIn", "{", false) {
@@ -280,7 +312,7 @@ mod tests {
     #[test]
     fn play_advances_by_less_than_a_frame_and_loops_over_the_range() {
         let (a, b) = (Tick::from_seconds_f64(1.0), Tick::from_seconds_f64(2.0));
-        let fp = FootagePlay { item: ItemId(1), from: a, wall: 100.0, range: (a, b), audio: None };
+        let fp = FootagePlay { item: ItemId(1), from: a, wall: 100.0, range: (a, b), audio: None, seen: 0 };
         let step = 1.0 / 60.0;
         let mut last = fp.time(100.0);
         for k in 1..30 {
@@ -290,5 +322,35 @@ mod tests {
         }
         let looped = fp.time(101.25);
         assert!(looped >= a && looped < Tick::from_seconds_f64(1.5), "past the Out point it starts over at the In point: {}", looped.seconds());
+    }
+    /// A solid opened in the panel and played through the `footage.play` command.
+    fn playing_app() -> (EffectcraftApp, egui::Context) {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let solid = effectcraft_engine::project::Solid { color: [0.5; 3], width: 10, height: 10, pixel_aspect: 1.0 };
+        let id = std::sync::Arc::make_mut(&mut app.session.project).add_item("S", Default::default(), None, ItemKind::Solid(solid));
+        app.session.execute("footage.open", json!({"item": id.0})).unwrap();
+        let ctx = egui::Context::default();
+        crate::menus::invoke(&mut app, &ctx, "footage.play", json!({"value": true})).unwrap();
+        assert!(app.footage_play.is_some(), "the command starts play (automation can press Play)");
+        (app, ctx)
+    }
+
+    /// Footage play stops once the panel is no longer drawn (another tab in front, or closed)
+    /// and when the composition preview plays: its looping sound used to play on forever.
+    #[test]
+    fn footage_play_stops_when_the_panel_is_hidden_or_the_comp_plays() {
+        let (mut app, ctx) = playing_app();
+        upkeep(&mut app);
+        assert!(app.footage_play.is_some(), "still drawn: plays on");
+        app.ui_pass_seq += 2;
+        upkeep(&mut app);
+        assert!(app.footage_play.is_none(), "a pass without the panel stops it");
+        let (mut app, _) = playing_app();
+        app.playback.playing = true;
+        upkeep(&mut app);
+        assert!(app.footage_play.is_none(), "the comp preview stops it");
+        let mut app2 = playing_app().0;
+        crate::menus::invoke(&mut app2, &ctx, "footage.play", json!({})).unwrap();
+        assert!(app2.footage_play.is_none(), "toggling pauses");
     }
 }

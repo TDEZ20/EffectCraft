@@ -250,6 +250,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             app.toggle_play_with(now, sc);
             json!({"playing": app.playback.playing, "shortcut": sc.id()})
         }
+        "footage.play" => crate::panels::footage_panel::set_playing(app, p.get("value").and_then(Value::as_bool), now)?,
         "playback.cacheWhenIdle" => {
             let r = toggle(&mut app.ui.cache_when_idle, &p);
             app.set_pref("previews.cacheFramesWhenIdle", r.clone())?;

@@ -224,6 +224,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("footage.open", "Open in Footage Panel", [], None, "{item: id|name}", always, open),
         crate::query!("footage.info", "Footage Panel State", "{}", info),
         cmd!("footage.setTime", "Footage Panel Time", [], None, "{time? (s, source) | frame?}", has_view_or_footage, set_time),
+        cmd!("footage.play", "Play Footage", [], None, "{value?: true plays, false pauses (default: toggle)}", has_view_or_footage, |s, p| super::frontend(
+            s,
+            "footage.play",
+            p
+        )),
         cmd!("footage.setIn", "Set In Point", [], None, "{time? | frame? (default: the panel's time)}", has_view_or_footage, |s, p| set_mark(s, p, false)),
         cmd!("footage.setOut", "Set Out Point", [], None, "{time? | frame? (default: the panel's time)}", has_view_or_footage, |s, p| set_mark(s, p, true)),
         cmd!("footage.clearInOut", "Clear In and Out", [], None, "{}", has_view_or_footage, clear_marks),
