@@ -150,3 +150,36 @@ fn explicit_base_on_static_property_reports_timing_without_enabling_animation() 
     assert_eq!(reply["value"], 25.0);
     assert!(prop(&s, layer, "transform/opacity").keys.is_empty());
 }
+
+/// Opacity key times (layer seconds) of layer `#1`.
+fn opacity_keys(s: &Session, layer: u64) -> Vec<f64> {
+    prop(s, layer, "transform/opacity").keys.iter().map(|k| k.time.seconds()).collect()
+}
+
+/// A new comp frame rate puts every keyframe on one of its frames: a key left between frames
+/// got a second key right next to it when keyed at the playhead (Alt+Shift+T, the stopwatch).
+/// Keys that land on one frame merge, keeping the one nearest it.
+#[test]
+fn changing_the_frame_rate_puts_keys_on_its_frames() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "R", "duration": 4, "frameRate": 60})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"name": "A", "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    // 60 fps frames 0, 2 and 25: at 12 fps frames 0, 0.4 and 5.
+    for (f, v) in [(0.0, 10.0), (2.0, 90.0), (25.0, 50.0)] {
+        s.execute("prop.addKey", json!({"layer": "#1", "path": "transform/opacity", "time": f / 60.0, "value": v})).unwrap();
+    }
+    s.execute("comp.settings", json!({"frameRate": 12})).unwrap();
+    let fr = s.active_comp().unwrap().frame_rate;
+    let keys = opacity_keys(&s, layer);
+    assert_eq!(keys.len(), 2, "two keys landed on frame 0 and merged: {keys:?}");
+    for t in &keys {
+        let f = t * fr.as_f64();
+        assert!((f - f.round()).abs() < 1e-6, "key at frame {f}");
+    }
+    let v0 = prop(&s, layer, "transform/opacity").keys[0].value.clone();
+    assert_eq!(v0, effectcraft_project::Value::Scalar(10.0), "the key that was on the frame stays");
+    // Keying at the playhead on that frame removes the key there instead of adding a second.
+    s.execute("time.set", json!({"time": keys[1]})).unwrap();
+    s.execute("prop.toggleKey", json!({"layer": "#1", "path": "transform/opacity"})).unwrap();
+    assert_eq!(opacity_keys(&s, layer).len(), 1, "toggled the key on the playhead's frame off");
+}
