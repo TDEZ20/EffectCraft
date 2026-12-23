@@ -370,36 +370,90 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         }
         return;
     }
-    let main = render_split(r, ctx, &plain, out);
+    let special = far_to_near(r, ctx, special);
+    let Some((m, md)) = render_split(r, ctx, &plain, out) else {
+        // Nothing else drawn: each layer blends whole, far to near.
+        for l in special {
+            if let Some((iso, _)) = render_split(r, ctx, &[l], out) {
+                r.composite_iso_with(ctx, l, iso, canvas, 1.0, matte3d_of(r, ctx, l, out));
+            }
+        }
+        return;
+    };
+    // The parts in front wait for the main scene. Each is a full frame, so only the first
+    // `KEPT_FRONTS` are held; the rest are rendered again after it (memory stays bounded).
     let mut fronts = vec![];
-    for l in far_to_near(r, ctx, special) {
+    let mut kept = 0;
+    for l in special {
+        let keep = kept < KEPT_FRONTS;
+        if !splits(l) {
+            // Stencil modes change the canvas where the layer is empty too: blended whole over
+            // the finished scene, faded where the main scene is nearer.
+            fronts.push(match keep.then(|| front_part(r, ctx, l, out, &m, &md)).flatten() {
+                Some((iso, matte)) => {
+                    kept += 1;
+                    Front::Kept(l, iso, matte)
+                }
+                None => Front::Redo(l),
+            });
+            continue;
+        }
         let Some((iso, depth)) = render_split(r, ctx, &[l], out) else { continue };
-        // A 3D matte layer is drawn through the camera too.
-        let matte3d = solo_matte(ctx, l).map(|(solo, active)| {
-            if active { render_layers(r, ctx, &[&solo], out).map(|(i, _)| i).unwrap_or_else(|| Image::new(out.0, out.1)) } else { Image::new(out.0, out.1) }
-        });
-        match &main {
-            Some((m, md)) if splits(l) => {
-                let (back, front) = behind_and_front(&iso, &depth, md);
-                r.composite_iso_with(ctx, l, back, canvas, 1.0, matte3d.clone());
-                fronts.push((l, front, matte3d));
-            }
-            Some((m, md)) => {
-                // Stencil modes change the canvas where the layer is empty too: blended whole
-                // over the finished scene, faded where the main scene is nearer.
-                let mut iso = iso;
-                occlude(&mut iso, &depth, m, md);
-                fronts.push((l, iso, matte3d));
-            }
-            None => fronts.push((l, iso, matte3d)),
+        let matte3d = matte3d_of(r, ctx, l, out);
+        let (back, front) = behind_and_front(&iso, &depth, &md);
+        drop((iso, depth));
+        if keep {
+            kept += 1;
+            r.composite_iso_with(ctx, l, back, canvas, 1.0, matte3d.clone());
+            fronts.push(Front::Kept(l, front, matte3d));
+        } else {
+            drop(front);
+            r.composite_iso_with(ctx, l, back, canvas, 1.0, matte3d);
+            fronts.push(Front::Redo(l));
         }
     }
-    if let Some((img, _)) = &main {
-        over(canvas, img);
-    }
-    for (l, iso, matte3d) in fronts {
+    over(canvas, &m);
+    for f in fronts {
+        let (l, iso, matte3d) = match f {
+            Front::Kept(l, iso, matte) => (l, iso, matte),
+            Front::Redo(l) => match front_part(r, ctx, l, out, &m, &md) {
+                Some((iso, matte)) => (l, iso, matte),
+                None => continue,
+            },
+        };
         r.composite_iso_with(ctx, l, iso, canvas, 1.0, matte3d);
     }
+}
+
+/// How many blended layers' front parts `draw_run` holds while the main scene is drawn (each a
+/// full frame: about 127 MiB at 4K); later ones are rendered again.
+pub const KEPT_FRONTS: usize = 2;
+
+/// A blended layer's part in front of the main scene, held or to render again.
+enum Front<'l> {
+    Kept(&'l Layer, Image, Option<Image>),
+    Redo(&'l Layer),
+}
+
+/// A blended layer's 3D track matte drawn through the camera (`None` when its matte, if any,
+/// is placed in 2D).
+fn matte3d_of(r: &Renderer, ctx: &EvalCtx, l: &Layer, out: (u32, u32)) -> Option<Image> {
+    solo_matte(ctx, l).map(|(solo, active)| {
+        if active { render_layers(r, ctx, &[&solo], out).map(|(i, _)| i).unwrap_or_else(|| Image::new(out.0, out.1)) } else { Image::new(out.0, out.1) }
+    })
+}
+
+/// A blended layer's part drawn after the main scene `m` (depth `md`), with its 3D matte: its
+/// pixels in front of the scene, or (stencil modes) all of it faded where the scene is nearer.
+fn front_part(r: &Renderer, ctx: &EvalCtx, l: &Layer, out: (u32, u32), m: &Image, md: &[f32]) -> Option<(Image, Option<Image>)> {
+    let (mut iso, depth) = render_split(r, ctx, &[l], out)?;
+    let iso = if splits(l) {
+        behind_and_front(&iso, &depth, md).1
+    } else {
+        occlude(&mut iso, &depth, m, md);
+        iso
+    };
+    Some((iso, matte3d_of(r, ctx, l, out)))
 }
 
 /// Premultiplied `img` over `canvas`.

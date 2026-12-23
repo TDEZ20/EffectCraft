@@ -1196,6 +1196,40 @@ fn a_blended_layer_behind_a_see_through_layer_stays_behind_it() {
     }
 }
 
+/// Many blended layers in front of the scene each still show, also those past the ones whose
+/// front parts are kept between the passes (rendered again).
+#[test]
+fn every_blended_layer_in_front_of_the_scene_shows() {
+    let (mut p, cid) = project(120, 90);
+    let blue = solid(&mut p, [0.0, 0.0, 1.0], 120, 90);
+    // The plain scene: a blue card at the back.
+    add(&mut p, cid, LayerSource::Solid { item: blue }, |l| {
+        l.switches.three_d = true;
+        set(l, "transform/position", Value::Vec3([60.0, 45.0, 100.0]));
+        set(l, "transform/anchor", Value::Vec3([60.0, 45.0, 0.0]));
+        set(l, "transform/scale", Value::Vec3([300.0, 300.0, 100.0]));
+    });
+    // Four small red Screen cards in front, side by side, each nearer than the last.
+    let red = solid(&mut p, [1.0, 0.0, 0.0], 10, 10);
+    for k in 0..4 {
+        add(&mut p, cid, LayerSource::Solid { item: red }, |l| {
+            l.switches.three_d = true;
+            l.blend_mode = effectcraft_color::BlendMode::Screen;
+            set(l, "transform/position", Value::Vec3([15.0 + 25.0 * k as f64, 45.0, -2.0 * k as f64]));
+            set(l, "transform/anchor", Value::Vec3([5.0, 5.0, 0.0]));
+        });
+    }
+    let img = render(&p, cid);
+    for k in 0..4 {
+        let x = 15 + 25 * k;
+        let px = img.data[45 * 120 + x];
+        // On a card the red channel rises; off them it stays blue only.
+        assert!(px[0] > 0.5 && px[2] > 0.5, "card {k}: {px:?}");
+    }
+    let gap = img.data[45 * 120 + 28];
+    assert!(gap[0] < 0.1, "between the cards: {gap:?}");
+}
+
 #[test]
 fn track_mattes_in_advanced_3d() {
     let (mut p, cid) = project(120, 90);
