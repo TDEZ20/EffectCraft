@@ -120,6 +120,9 @@ pub struct Prepared<'p, 'a> {
     pub scale: f64,
     /// The scene is in the working encoding already (linear projects): no sRGB encode.
     pub linear: bool,
+    /// Every visible fragment sets the depth ([`Scene::split_depth`]): a run split for blend
+    /// modes, whose layers are ordered by it.
+    split: bool,
 }
 
 impl<'p, 'a> Prepared<'p, 'a> {
@@ -134,22 +137,31 @@ impl<'p, 'a> Prepared<'p, 'a> {
             dof: cam.dof.filter(|_| !ctx.comp.draft_3d && !r.opts.draft),
             scale: r.opts.scale,
             linear: r.pipe.linear || r.pipe.linear_blend,
+            split: false,
         }
+    }
+
+    /// [`Prepared::new`] for a part of a run split for blend modes ([`Scene::split_depth`]).
+    fn split(r: &'p Renderer<'a>, ctx: &'p EvalCtx<'a>, layers: &'p [&'p Layer], out: (u32, u32)) -> Self {
+        Prepared { split: true, ..Self::new(r, ctx, layers, out) }
     }
 
     /// The scene of sub-sample `i` (`0..samples`), spread over the comp's shutter (angle and
     /// phase).
     pub fn scene(&self, i: usize) -> Scene {
         let n = self.samples;
-        if n <= 1 {
-            return scene::build(self.r, self.ctx, self.layers, self.out);
-        }
-        let ctx = self.ctx;
-        let fd = ctx.comp.frame_duration().seconds();
-        let (angle, phase) = (ctx.comp.shutter_angle / 360.0, ctx.comp.shutter_phase / 360.0);
-        let f = phase + angle * i as f64 / (n - 1) as f64;
-        let sub = ctx.at(ctx.time + effectcraft_time::Tick::from_seconds_f64(f * fd));
-        scene::build_at(self.r, ctx, Some(&sub), self.layers, self.out)
+        let mut s = if n <= 1 {
+            scene::build(self.r, self.ctx, self.layers, self.out)
+        } else {
+            let ctx = self.ctx;
+            let fd = ctx.comp.frame_duration().seconds();
+            let (angle, phase) = (ctx.comp.shutter_angle / 360.0, ctx.comp.shutter_phase / 360.0);
+            let f = phase + angle * i as f64 / (n - 1) as f64;
+            let sub = ctx.at(ctx.time + effectcraft_time::Tick::from_seconds_f64(f * fd));
+            scene::build_at(self.r, ctx, Some(&sub), self.layers, self.out)
+        };
+        s.split_depth = self.split;
+        s
     }
 }
 
@@ -208,13 +220,22 @@ pub fn render_prepared(p: &Prepared) -> Rendered {
 /// depth is the nearest over the samples. The whole run goes to the accelerator when it
 /// implements [`crate::Accelerator::render_3d`].
 pub(crate) fn render_layers(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out: (u32, u32)) -> Option<(Image, Vec<f32>)> {
-    let p = Prepared::new(r, ctx, layers, out);
+    render_prepared_on(r, &Prepared::new(r, ctx, layers, out))
+}
+
+/// [`render_layers`] for a part of a run split for blend modes ([`Prepared::split`]).
+fn render_split(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out: (u32, u32)) -> Option<(Image, Vec<f32>)> {
+    render_prepared_on(r, &Prepared::split(r, ctx, layers, out))
+}
+
+/// A prepared run on the accelerator, else on the CPU.
+fn render_prepared_on(r: &Renderer, p: &Prepared) -> Option<(Image, Vec<f32>)> {
     if let Some(a) = r.active_accel()
-        && let Some(res) = a.render_3d(&p)
+        && let Some(res) = a.render_3d(p)
     {
         return res;
     }
-    render_prepared(&p)
+    render_prepared(p)
 }
 
 /// The run as one prepared scene for an accelerator's compositor when it can be composited
@@ -249,7 +270,7 @@ pub struct SplitRun<'p, 'a> {
 impl<'p, 'a> SplitRun<'p, 'a> {
     /// The plain layers as one scene.
     pub fn main(&self) -> Prepared<'_, 'a> {
-        Prepared::new(self.r, self.ctx, &self.plain, self.out)
+        Prepared::split(self.r, self.ctx, &self.plain, self.out)
     }
 
     /// Number of special layers.
@@ -268,7 +289,7 @@ impl<'p, 'a> SplitRun<'p, 'a> {
 
     /// Special layer `i` rendered on its own.
     pub fn special(&self, i: usize) -> Prepared<'_, 'a> {
-        Prepared::new(self.r, self.ctx, std::slice::from_ref(&self.special[i]), self.out)
+        Prepared::split(self.r, self.ctx, std::slice::from_ref(&self.special[i]), self.out)
     }
 
     /// `f` with special layer `i`'s 3D track matte as a prepared run (`None` when the matte
@@ -335,39 +356,98 @@ fn needs_2d_composite(ctx: &EvalCtx, l: &Layer) -> bool {
 ///
 /// Layers with a blend mode, a track matte or Preserve Transparency can't blend inside the
 /// depth-buffered scene: they are rendered on their own (lit by the same lights, through the
-/// same camera), hidden where the rest of the run is nearer, then composited through the 2D
-/// path (matte, Preserve Transparency, blend mode) from the farthest to the nearest.
+/// same camera) and composited through the 2D path (matte, Preserve Transparency, blend mode),
+/// from the farthest to the nearest. Each is split by depth against the rest of the run (the
+/// main scene, see [`Scene::split_depth`]): what lies behind it is blended first, then the main
+/// scene goes over, then what lies in front of it is blended, so a blended layer at the back
+/// stays behind see-through layers in front of it ([`behind_and_front`]).
 pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image) {
     let out = (canvas.width, canvas.height);
     let (special, plain): (Vec<&Layer>, Vec<&Layer>) = run.iter().copied().partition(|l| needs_2d_composite(ctx, l));
-    let main = render_layers(r, ctx, &plain, out);
-    if let Some((img, _)) = &main {
-        canvas.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(d, s)| {
-            let k = 1.0 - s[3];
-            *d = [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k];
-        });
-    }
     if special.is_empty() {
+        if let Some((img, _)) = render_layers(r, ctx, &plain, out) {
+            over(canvas, &img);
+        }
         return;
     }
+    let main = render_split(r, ctx, &plain, out);
+    let mut fronts = vec![];
     for l in far_to_near(r, ctx, special) {
-        let Some((mut iso, depth)) = render_layers(r, ctx, &[l], out) else { continue };
-        if let Some((m, md)) = &main {
-            iso.data.par_iter_mut().zip(depth.par_iter()).zip(m.data.par_iter().zip(md.par_iter())).for_each(|((p, z), (q, mz))| {
-                if *mz < *z - 0.01 * z.abs().max(1.0) {
-                    let k = 1.0 - q[3].clamp(0.0, 1.0);
-                    for c in p.iter_mut() {
-                        *c *= k;
-                    }
-                }
-            });
-        }
+        let Some((iso, depth)) = render_split(r, ctx, &[l], out) else { continue };
         // A 3D matte layer is drawn through the camera too.
         let matte3d = solo_matte(ctx, l).map(|(solo, active)| {
             if active { render_layers(r, ctx, &[&solo], out).map(|(i, _)| i).unwrap_or_else(|| Image::new(out.0, out.1)) } else { Image::new(out.0, out.1) }
         });
+        match &main {
+            Some((m, md)) if splits(l) => {
+                let (back, front) = behind_and_front(&iso, &depth, md);
+                r.composite_iso_with(ctx, l, back, canvas, 1.0, matte3d.clone());
+                fronts.push((l, front, matte3d));
+            }
+            Some((m, md)) => {
+                // Stencil modes change the canvas where the layer is empty too: blended whole
+                // over the finished scene, faded where the main scene is nearer.
+                let mut iso = iso;
+                occlude(&mut iso, &depth, m, md);
+                fronts.push((l, iso, matte3d));
+            }
+            None => fronts.push((l, iso, matte3d)),
+        }
+    }
+    if let Some((img, _)) = &main {
+        over(canvas, img);
+    }
+    for (l, iso, matte3d) in fronts {
         r.composite_iso_with(ctx, l, iso, canvas, 1.0, matte3d);
     }
+}
+
+/// Premultiplied `img` over `canvas`.
+fn over(canvas: &mut Image, img: &Image) {
+    canvas.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(d, s)| {
+        let k = 1.0 - s[3];
+        *d = [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k];
+    });
+}
+
+/// Whether a blended layer can be split into its parts behind and in front of the main scene:
+/// not the stencil modes, which clear the canvas where the layer is empty.
+pub fn splits(l: &Layer) -> bool {
+    !matches!(l.blend_mode, effectcraft_color::BlendMode::StencilAlpha | effectcraft_color::BlendMode::StencilLuma)
+}
+
+/// Is a pixel at depth `z` behind the main scene's surface at depth `mz` (∞ where empty)?
+/// The GPU's `occlude` kernel uses the same test.
+pub fn is_behind(z: f32, mz: f32) -> bool {
+    z.is_finite() && mz < z - 0.01 * z.abs().max(1.0)
+}
+
+/// A layer image with its depth split into the pixels behind the main scene (depth `md`) and
+/// the rest (in front of it, or where the main scene is empty).
+fn behind_and_front(iso: &Image, depth: &[f32], md: &[f32]) -> (Image, Image) {
+    let (mut back, mut front) = (Image::new(iso.width, iso.height), Image::new(iso.width, iso.height));
+    back.data.par_iter_mut().zip(front.data.par_iter_mut()).zip(iso.data.par_iter().zip(depth.par_iter().zip(md.par_iter()))).for_each(
+        |((b, f), (p, (z, mz)))| {
+            if is_behind(*z, *mz) {
+                *b = *p;
+            } else {
+                *f = *p;
+            }
+        },
+    );
+    (back, front)
+}
+
+/// Fade a layer image where the main scene (`m`, depth `md`) is nearer.
+fn occlude(iso: &mut Image, depth: &[f32], m: &Image, md: &[f32]) {
+    iso.data.par_iter_mut().zip(depth.par_iter()).zip(m.data.par_iter().zip(md.par_iter())).for_each(|((p, z), (q, mz))| {
+        if is_behind(*z, *mz) {
+            let k = 1.0 - q[3].clamp(0.0, 1.0);
+            for c in p.iter_mut() {
+                *c *= k;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

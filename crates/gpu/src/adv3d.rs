@@ -78,7 +78,7 @@ fn buffer_bytes(count: u64, stride: u64, limit: u64) -> Option<u64> {
 /// Checking these before serialization bounds host packing as well as the GPU uploads.
 fn packed_bytes(counts: [u64; 6], uniform_limit: u64, storage_limit: u64, buffer_limit: u64) -> Option<[u64; 7]> {
     let mut sizes = [0; 7];
-    sizes[0] = buffer_bytes(44, 4, uniform_limit.min(buffer_limit))?;
+    sizes[0] = buffer_bytes(48, 4, uniform_limit.min(buffer_limit))?;
     for (index, (count, stride)) in counts.into_iter().zip([96, 16, 16, 80, 80, 4]).enumerate() {
         let size = count.checked_mul(stride)?.max(16);
         sizes[index + 1] = buffer_bytes(size, 1, storage_limit.min(buffer_limit))?;
@@ -165,11 +165,11 @@ mod capability_tests {
 
     #[test]
     fn packed_arrays_preflight_exact_strides_and_empty_padding() {
-        assert_eq!(packed_bytes([0; 6], 176, 16, 176), Some([176, 16, 16, 16, 16, 16, 16]));
-        assert_eq!(packed_bytes([2; 6], 176, 192, 192), Some([176, 192, 32, 32, 160, 160, 16]));
-        assert!(packed_bytes([0; 6], 175, 16, 176).is_none());
-        assert!(packed_bytes([0; 6], 176, 15, 176).is_none());
-        assert!(packed_bytes([2; 6], 176, 192, 191).is_none());
+        assert_eq!(packed_bytes([0; 6], 192, 16, 192), Some([192, 16, 16, 16, 16, 16, 16]));
+        assert_eq!(packed_bytes([2; 6], 192, 192, 192), Some([192, 192, 32, 32, 160, 160, 16]));
+        assert!(packed_bytes([0; 6], 191, 16, 192).is_none());
+        assert!(packed_bytes([0; 6], 192, 15, 192).is_none());
+        assert!(packed_bytes([2; 6], 192, 192, 191).is_none());
         for index in 0..6 {
             let mut counts = [0; 6];
             counts[index] = u64::MAX;
@@ -204,7 +204,7 @@ mod capability_tests {
         };
         for (scene, counts) in [(Scene::default(), [0; 6]), (scene, [1; 6])] {
             let actual = pack(&scene).map(|bytes| bytes.len() as u64);
-            assert_eq!(Some(actual), packed_bytes(counts, 176, 176, 176));
+            assert_eq!(Some(actual), packed_bytes(counts, 192, 192, 192));
         }
     }
 }
@@ -346,6 +346,7 @@ fn pack(s: &Scene) -> [Vec<u8>; 7] {
     // The environment's dominant direction (its shadow's source), for the shadow bias slope,
     // and its key fraction — how much of its light the shadow can remove (shade::env_shadow).
     globals.extend([e.sun[0], e.sun[1], e.sun[2], e.key]);
+    globals.extend([effectcraft_render::three_d::adv::raster::depth_alpha(s), 0.0, 0.0, 0.0]);
     let mats = s.materials.iter().flat_map(|m| {
         let flags = (m.double_sided as u32)
             | (m.unlit as u32) << 1
@@ -1062,15 +1063,26 @@ pub(crate) fn draw_run(e: &mut Enc, prep: &Prepared, canvas: &GpuImage) -> Optio
 
 /// A layer rendered on its own (`iso`), finished, and hidden where the run's main scene is
 /// nearer (`adv::draw_run`'s 2D compositing path).
-pub(crate) fn occluded(e: &mut Enc, iso: &Resolved, main: &Resolved, encode: bool) -> GpuImage {
+pub(crate) fn occluded(e: &mut Enc, iso: &Resolved, main: &Resolved, encode: bool, part: Part) -> GpuImage {
     let img = finish(e, iso, encode, None);
     let (w, h) = (iso.width, iso.height);
     let out = e.image(w, h);
     let (iv, ov) = (img.texture.create_view(&Default::default()), out.texture.create_view(&Default::default()));
     let b =
         Binds { color: Some(&iv), bufs: [None, Some(&iso.depth), Some(&main.acc), None, Some(&main.depth), None, None], out: Some(&ov), ..Default::default() };
-    dispatch(e, "occlude", [w, h, 0, 0], [0.0; 4], b, pixel_groups(w, h));
+    dispatch(e, "occlude", [w, h, part as u32, 0], [0.0; 4], b, pixel_groups(w, h));
     out
+}
+
+/// Which part of a special layer [`occluded`] keeps (`occlude`'s mode).
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    /// All of it, faded where the main scene is nearer.
+    Faded = 0,
+    /// Only the pixels behind the main scene.
+    Behind = 1,
+    /// Only the pixels in front of it (or where it is empty).
+    Front = 2,
 }
 
 /// Kernels of `sky.wgsl` (the shared compute module).

@@ -150,11 +150,14 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
     Some(())
 }
 
-/// `three_d::adv::draw_run`'s split path on the GPU canvas: the plain layers as one scene over
-/// the canvas, then each special layer (far to near) rendered alone, hidden where the main
-/// scene is nearer, matted (a 3D matte through the camera, else the 2D placement), Preserve
-/// Transparency and blended. `None` = render the run on the CPU.
+/// `three_d::adv::draw_run`'s split path on the GPU canvas: each special layer (far to near)
+/// rendered alone and split by depth against the plain layers' scene; the parts behind it are
+/// blended onto the canvas, then the scene goes over, then the parts in front are blended
+/// (matted: a 3D matte through the camera, else the 2D placement; Preserve Transparency).
+/// Stencil modes are blended whole after the scene, faded where it is nearer. `None` = render
+/// the run on the CPU.
 fn draw_split(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, split: &effectcraft_render::three_d::adv::SplitRun, canvas: &GpuImage) -> Option<GpuImage> {
+    use crate::adv3d::Part;
     let (w, h) = (canvas.width, canvas.height);
     let main_prep = split.main();
     if main_prep.out != (w, h) {
@@ -162,16 +165,10 @@ fn draw_split(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, split: &effectcraft_rend
     }
     let encode = !main_prep.linear;
     let main = crate::adv3d::resolve_run(e, &main_prep)?;
-    let mut cv = match &main {
-        Some(m) => crate::adv3d::finish(e, m, encode, Some(canvas)),
-        None => canvas.clone(),
-    };
+    let mut cv = canvas.clone();
+    let mut fronts = vec![];
     for i in 0..split.len() {
         let Some(iso) = crate::adv3d::resolve_run(e, &split.special(i))? else { continue };
-        let iso = match &main {
-            Some(m) => crate::adv3d::occluded(e, &iso, m, encode),
-            None => crate::adv3d::finish(e, &iso, encode, None),
-        };
         let matte3d = split.with_matte3d(i, |p| match p {
             None => Some(e.zeros(w, h)),
             Some(p) => Some(match crate::adv3d::resolve_run(e, p)? {
@@ -183,7 +180,22 @@ fn draw_split(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, split: &effectcraft_rend
             Some(m) => Some(m?),
             None => None,
         };
-        composite_iso_with(e, r, ctx, split.layer(i), iso, &mut cv, 1.0, matte3d, None)?;
+        let layer = split.layer(i);
+        match &main {
+            Some(m) if effectcraft_render::three_d::adv::splits(layer) => {
+                let back = crate::adv3d::occluded(e, &iso, m, encode, Part::Behind);
+                composite_iso_with(e, r, ctx, layer, back, &mut cv, 1.0, matte3d.clone(), None)?;
+                fronts.push((layer, crate::adv3d::occluded(e, &iso, m, encode, Part::Front), matte3d));
+            }
+            Some(m) => fronts.push((layer, crate::adv3d::occluded(e, &iso, m, encode, Part::Faded), matte3d)),
+            None => fronts.push((layer, crate::adv3d::finish(e, &iso, encode, None), matte3d)),
+        }
+    }
+    if let Some(m) = &main {
+        cv = crate::adv3d::finish(e, m, encode, Some(&cv));
+    }
+    for (layer, iso, matte3d) in fronts {
+        composite_iso_with(e, r, ctx, layer, iso, &mut cv, 1.0, matte3d, None)?;
     }
     Some(cv)
 }

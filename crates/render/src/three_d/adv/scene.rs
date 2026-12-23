@@ -221,6 +221,9 @@ pub struct Scene {
     pub ambient: [f32; 3],
     /// Shading inputs and outputs are linear (no sRGB conversion needed).
     pub linear_io: bool,
+    /// Every visible transparent fragment sets the depth, not only mostly solid ones (a run with
+    /// blend modes: the blended layers are placed in front of or behind the rest by it).
+    pub split_depth: bool,
 }
 
 /// Row-major f32 copy of a matrix.

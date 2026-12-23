@@ -1165,6 +1165,37 @@ fn blend_modes_and_occlusion_in_advanced_3d() {
     assert!((n[0] - 0.5).abs() < 0.02 && (n[1] - 0.5).abs() < 0.02, "{n:?}");
 }
 
+/// A layer farther back with a blend mode stays behind the layers in front of it, even where
+/// they are see-through (cut-outs, text, layers under 100% opacity, here 40%): it used to be
+/// blended over the finished scene and showed through them as if it were on top.
+#[test]
+fn a_blended_layer_behind_a_see_through_layer_stays_behind_it() {
+    for front_opacity in [40.0, 80.0] {
+        let (mut p, cid) = project(120, 90);
+        let red = solid(&mut p, [1.0, 0.0, 0.0], 60, 60);
+        let blue = solid(&mut p, [0.0, 0.0, 1.0], 60, 60);
+        // Bottom of the stack and farthest away: a red card in Screen mode.
+        add(&mut p, cid, LayerSource::Solid { item: red }, |l| {
+            l.switches.three_d = true;
+            l.blend_mode = effectcraft_color::BlendMode::Screen;
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, 50.0]));
+            set(l, "transform/anchor", Value::Vec3([30.0, 30.0, 0.0]));
+        });
+        // In front: a see-through blue card.
+        add(&mut p, cid, LayerSource::Solid { item: blue }, |l| {
+            l.switches.three_d = true;
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, -50.0]));
+            set(l, "transform/anchor", Value::Vec3([30.0, 30.0, 0.0]));
+            set(l, "transform/opacity", Value::Scalar(front_opacity));
+        });
+        // Where they overlap the blue card covers its share of the red one (on top, the red
+        // card showed at full strength).
+        let px = render(&p, cid).data[45 * 120 + 60];
+        let k = front_opacity as f32 / 100.0;
+        assert!(px[0] < 1.0 - k + 0.1 && px[2] > k - 0.1, "front at {front_opacity}%: {px:?}");
+    }
+}
+
 #[test]
 fn track_mattes_in_advanced_3d() {
     let (mut p, cid) = project(120, 90);

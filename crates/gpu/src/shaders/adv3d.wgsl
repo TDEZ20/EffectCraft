@@ -274,8 +274,14 @@ fn occlude(@builtin(global_invocation_id) id: vec3<u32>) {
     var p = textureLoad(color_in, q, 0);
     let z = depth[i];
     let mz = radius[i];
-    if (z < BIG * 0.5 && mz < z - 0.01 * max(abs(z), 1.0)) {
+    // Behind the main scene's surface (the CPU's `adv::is_behind`). Mode (P.u0.z): 0 fade there
+    // by its alpha, 1 keep only those pixels, 2 keep only the others.
+    let behind = z < BIG * 0.5 && mz < z - 0.01 * max(abs(z), 1.0);
+    let mode = P.u0.z;
+    if (mode == 0u && behind) {
         p *= 1.0 - clamp(src[i].w, 0.0, 1.0);
+    } else if ((mode == 1u && !behind) || (mode == 2u && behind)) {
+        p = vec4<f32>(0.0);
     }
     textureStore(out, q, p);
 }
