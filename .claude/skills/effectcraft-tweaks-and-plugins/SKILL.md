@@ -21,7 +21,7 @@ steps in order, then tell Ty in a few bullets where things stand.
 |---|---|
 | `tdez20/effectcraft` | Ty's fork of storytold/effectcraft |
 | `claude/lucid-carson-me0ep8` | the fork's default branch **and** the work branch; every push lands here |
-| `review-base` | a frozen copy of the untouched upstream import (`4f58404`); never push to it |
+| `review-base` | the untouched upstream import; only the upstream-update skill moves it (fast-forward to a new import) |
 | PR **#4** (`claude/lucid-carson-me0ep8` → `review-base`) | the "meeting room" where Codex reviews; **never merge it** |
 | Codex | the `chatgpt-codex-connector[bot]`; reviews when someone comments `@codex review` |
 | Ty's Mac | updates with `cd ~/EffectCraft-dev && git pull && bash install-on-mac.sh` |
