@@ -597,37 +597,6 @@ pub fn bar_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn per_object_outlines_follow_cropped_padded_and_scaled_input_coordinates() {
-        use effectcraft_engine::{effects::Buf, raster::Image};
-        let seg = fx::FrameSeg { w: 4, h: 2, matte: vec![0, 0, 255, 255, 0, 0, 255, 255], refine: vec![0; 8], ..Default::default() };
-        for (offset, scale, expected) in [
-            ([-2.0, 0.0], 1.0, vec![true, true]),
-            ([0.0, 0.0], 0.5, vec![false, true]),
-            ([-1.0, 0.0], 0.5, vec![true, false]),
-            ([2.0, 0.0], 1.0, vec![false, false]),
-        ] {
-            let inp = Buf { img: Image::new(2, 1), offset, scale };
-            assert_eq!(object_mask_in_input(&seg, &inp), expected, "offset={offset:?}, scale={scale}");
-        }
-        let inp = Buf { img: Image::new(6, 4), offset: [1.0, 1.0], scale: 1.0 };
-        let expected: Vec<bool> = (0..24).map(|i| matches!((i % 6, i / 6), (3 | 4, 1 | 2))).collect();
-        assert_eq!(object_mask_in_input(&seg, &inp), expected);
-    }
-
-    #[test]
-    fn confidence_colours_run_from_green_to_red_and_absent_is_slate() {
-        let (g, a, r) = (trust_color(0.99, false), trust_color(0.6, false), trust_color(0.1, false));
-        assert_eq!(trust_color(0.85, false), g);
-        assert_eq!(trust_color(0.5, false), a);
-        assert_eq!(trust_color(f32::NAN, false), r);
-    }
-}
-
 /// What the Layer panel's Roto Brush badge says (see [`status_badge`]).
 #[derive(Clone, Debug, PartialEq)]
 enum Badge {
@@ -710,4 +679,35 @@ pub fn status_badge(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egu
     }
     painter.galley(pos2(r.min.x + pad + spin_w, r.min.y + pad * 0.7), galley, colour);
     app.auto.add("layerPanel.roto.status", r, &text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_object_outlines_follow_cropped_padded_and_scaled_input_coordinates() {
+        use effectcraft_engine::{effects::Buf, raster::Image};
+        let seg = fx::FrameSeg { w: 4, h: 2, matte: vec![0, 0, 255, 255, 0, 0, 255, 255], refine: vec![0; 8], ..Default::default() };
+        for (offset, scale, expected) in [
+            ([-2.0, 0.0], 1.0, vec![true, true]),
+            ([0.0, 0.0], 0.5, vec![false, true]),
+            ([-1.0, 0.0], 0.5, vec![true, false]),
+            ([2.0, 0.0], 1.0, vec![false, false]),
+        ] {
+            let inp = Buf { img: Image::new(2, 1), offset, scale };
+            assert_eq!(object_mask_in_input(&seg, &inp), expected, "offset={offset:?}, scale={scale}");
+        }
+        let inp = Buf { img: Image::new(6, 4), offset: [1.0, 1.0], scale: 1.0 };
+        let expected: Vec<bool> = (0..24).map(|i| matches!((i % 6, i / 6), (3 | 4, 1 | 2))).collect();
+        assert_eq!(object_mask_in_input(&seg, &inp), expected);
+    }
+
+    #[test]
+    fn confidence_colours_run_from_green_to_red_and_absent_is_slate() {
+        let (g, a, r) = (trust_color(0.99, false), trust_color(0.6, false), trust_color(0.1, false));
+        assert_eq!(trust_color(0.85, false), g);
+        assert_eq!(trust_color(0.5, false), a);
+        assert_eq!(trust_color(f32::NAN, false), r);
+    }
 }
