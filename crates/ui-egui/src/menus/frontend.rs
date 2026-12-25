@@ -271,6 +271,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             app.toggle_play_with(now, sc);
             json!({"playing": app.playback.playing, "shortcut": sc.id()})
         }
+        "footage.play" => crate::panels::footage_panel::set_playing(app, p.get("value").and_then(Value::as_bool), now)?,
         "playback.cacheWhenIdle" => {
             let r = toggle(&mut app.ui.cache_when_idle, &p);
             app.set_pref("previews.cacheFramesWhenIdle", r.clone())?;
@@ -672,6 +673,8 @@ pub(super) fn file_dialog_with_presets(
 ) -> Option<Result<Value, String>> {
     enum Ask {
         Folder,
+        /// One or more folders.
+        Folders,
         /// Footage, or a file with one of these extensions.
         Import(&'static [&'static str]),
         OpenProject,
@@ -724,7 +727,7 @@ pub(super) fn file_dialog_with_presets(
         "effect.plugins.install" if params.get("folder").is_none() && params.get("path").is_none() => ("path", Ask::Open(&["wasm"])),
         "effect.helpers.load" => ("path", Ask::Folder),
         "file.replaceFootage" => ("path", Ask::Import(&[])),
-        "file.relinkFootage" => ("folder", Ask::Folder),
+        "file.relinkFootage" if params.get("folder").is_none() => ("folders", Ask::Folders),
         "file.collectFiles" => ("folder", Ask::Save("Collected Files".into())),
         // An open XML project gets ` copy` too: the copy never writes over the open file.
         "file.saveCopyAsXml" => {
@@ -762,6 +765,7 @@ pub(super) fn file_dialog_with_presets(
     if let Some(spawn) = app.hooks.file_dialog_async.as_ref() {
         let request = match ask {
             Ask::Folder => crate::FileDialog::Folder,
+            Ask::Folders => crate::FileDialog::Folders,
             Ask::Import(more) => crate::FileDialog::Open { exts: importable(more).iter().map(|e| e.to_string()).collect(), many: key == "paths" },
             Ask::OpenProject => crate::FileDialog::OpenProject,
             Ask::Open(exts) => crate::FileDialog::Open { exts: exts.iter().map(|e| e.to_string()).collect(), many: false },
@@ -784,6 +788,10 @@ pub(super) fn file_dialog_with_presets(
         Ask::Folder => {
             let Some(f) = app.hooks.pick_folder.as_ref() else { return Some(Err("no folder dialog available (pass `folder`)".into())) };
             f().map(Value::from)
+        }
+        Ask::Folders => {
+            let Some(f) = app.hooks.pick_folder.as_ref() else { return Some(Err("no folder dialog available (pass `folders`)".into())) };
+            f().map(|f| json!([f]))
         }
         Ask::Import(more) => {
             let Some(f) = app.hooks.pick_files.as_ref() else { return Some(Err("no file dialog available (pass `paths`)".into())) };
@@ -841,7 +849,7 @@ pub(super) fn preset_save_default(dir: Option<&std::path::Path>) -> std::borrow:
 fn picked_value(key: &str, paths: Vec<String>) -> Option<Value> {
     match (paths.is_empty(), key) {
         (true, _) => None,
-        (false, "paths") => Some(json!(paths)),
+        (false, "paths" | "folders") => Some(json!(paths)),
         (false, _) => paths.into_iter().next().map(Value::from),
     }
 }

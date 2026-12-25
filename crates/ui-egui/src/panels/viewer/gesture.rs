@@ -68,6 +68,17 @@ pub(super) enum Gesture {
         /// (−1 when one parent is flipped): they turn by the same angle on screen.
         others: Vec<(LayerId, f64, f64)>,
     },
+    /// Dragging a text character's pivot X: More Options ▸ Grouping Alignment.
+    GroupAlign {
+        layer: LayerId,
+        /// Layer-space distance that 100% moves the grabbed pivot (x, y).
+        span: [f64; 2],
+        start_align: [f64; 2],
+        /// Comp point where the button went down.
+        start: [f64; 2],
+        /// Comp → layer.
+        inv: Mat3,
+    },
     Anchor {
         layer: LayerId,
         start_anchor: [f64; 3],

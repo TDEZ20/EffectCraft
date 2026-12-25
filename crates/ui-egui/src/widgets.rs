@@ -188,7 +188,7 @@ pub fn hot_number_step_at(
     let col = if resp.hovered() || resp.dragged() { t.accent_hover } else { t.hot_text };
     ui.painter().galley_with_override_text_color(rect.min + vec2(2.0, 2.0), galley, col);
     if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
     }
     let y = rect.max.y - 2.0;
     ui.painter().line_segment(
@@ -197,7 +197,9 @@ pub fn hot_number_step_at(
     );
     let mut out = None;
     if resp.dragged() {
-        let dx = resp.drag_delta().x as f64;
+        // Right or up raises the value, left or down lowers it.
+        let d = resp.drag_delta();
+        let dx = (d.x - d.y) as f64;
         let mult = ui.input(|i| {
             if i.modifiers.shift {
                 10.0

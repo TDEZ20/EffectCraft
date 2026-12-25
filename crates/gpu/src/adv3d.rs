@@ -1,7 +1,8 @@
 //! The Advanced 3D rasteriser on wgpu: a render pipeline with a reversed-Z depth buffer
 //! (`Depth32Float`, Greater), the scene's materials, textures, lights and shadow maps in
 //! storage buffers, and `advanced3d.wgsl`'s physically based fragment shader. Opaque triangles
-//! are drawn with depth writes, then the sorted transparent ones blended over (premultiplied).
+//! are drawn with depth writes, then the sorted transparent ones blended over (premultiplied),
+//! then those again writing only the camera depth of their mostly solid fragments.
 //! Colour (`Rgba16Float`) and camera depth (`R32Uint` holding f32 bits) stay on the GPU for `adv3d.wgsl`'s
 //! compute kernels, which run the rest of `effectcraft_render::three_d::adv::render_prepared`:
 //! the 2×2 supersampling resolve, the motion-blur sub-sample average (nearest depth), the
@@ -20,9 +21,9 @@ use crate::context::{Enc, GpuContext, GpuImage};
 
 /// Pipelines (built on first use).
 pub(crate) struct Pipes {
-    /// (opaque, transparent); `None` when the adapter can't rasterise ([`raster_unsupported`]):
-    /// scenes then render on the CPU.
-    raster: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// (opaque, transparent, transparent depth); `None` when the adapter can't rasterise
+    /// ([`raster_unsupported`]): scenes then render on the CPU.
+    raster: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     post: Post,
 }
 
@@ -77,135 +78,12 @@ fn buffer_bytes(count: u64, stride: u64, limit: u64) -> Option<u64> {
 /// Checking these before serialization bounds host packing as well as the GPU uploads.
 fn packed_bytes(counts: [u64; 6], uniform_limit: u64, storage_limit: u64, buffer_limit: u64) -> Option<[u64; 7]> {
     let mut sizes = [0; 7];
-    sizes[0] = buffer_bytes(44, 4, uniform_limit.min(buffer_limit))?;
+    sizes[0] = buffer_bytes(48, 4, uniform_limit.min(buffer_limit))?;
     for (index, (count, stride)) in counts.into_iter().zip([96, 16, 16, 80, 80, 4]).enumerate() {
         let size = count.checked_mul(stride)?.max(16);
         sizes[index + 1] = buffer_bytes(size, 1, storage_limit.min(buffer_limit))?;
     }
     Some(sizes)
-}
-
-#[cfg(test)]
-mod capability_tests {
-    use super::*;
-
-    fn supported(format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
-        let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        wgpu::TextureFormatFeatures {
-            allowed_usages: if format == DEPTH { rt } else { rt | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC },
-            flags: if format == COLOR { wgpu::TextureFormatFeatureFlags::BLENDABLE } else { wgpu::TextureFormatFeatureFlags::empty() },
-        }
-    }
-
-    fn downlevel() -> wgpu::DownlevelFlags {
-        wgpu::DownlevelFlags::FRAGMENT_STORAGE | wgpu::DownlevelFlags::INDEPENDENT_BLEND
-    }
-
-    #[test]
-    fn matching_raster_capabilities_are_accepted_without_optional_features() {
-        assert!(raster_capability_reason(downlevel(), supported).is_none());
-    }
-
-    #[test]
-    fn fragment_storage_and_independent_blending_are_required() {
-        for flag in [wgpu::DownlevelFlags::FRAGMENT_STORAGE, wgpu::DownlevelFlags::INDEPENDENT_BLEND] {
-            assert!(raster_capability_reason(downlevel() - flag, supported).is_some());
-        }
-    }
-
-    #[test]
-    fn color_and_integer_depth_require_their_actual_texture_usages() {
-        for target in [COLOR, DEPTH_OUT] {
-            for usage in [wgpu::TextureUsages::RENDER_ATTACHMENT, wgpu::TextureUsages::TEXTURE_BINDING, wgpu::TextureUsages::COPY_SRC] {
-                assert!(
-                    raster_capability_reason(downlevel(), |format| {
-                        let mut features = supported(format);
-                        if format == target {
-                            features.allowed_usages.remove(usage);
-                        }
-                        features
-                    })
-                    .is_some()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn color_blending_and_depth_attachment_are_required() {
-        for target in [COLOR, DEPTH] {
-            assert!(
-                raster_capability_reason(downlevel(), |format| {
-                    let mut features = supported(format);
-                    if format == target {
-                        if target == COLOR {
-                            features.flags.remove(wgpu::TextureFormatFeatureFlags::BLENDABLE);
-                        } else {
-                            features.allowed_usages.remove(wgpu::TextureUsages::RENDER_ATTACHMENT);
-                        }
-                    }
-                    features
-                })
-                .is_some()
-            );
-        }
-    }
-
-    #[test]
-    fn byte_guards_use_each_buffer_stride_and_reject_overflow() {
-        assert_eq!(buffer_bytes(2, VERTEX_SIZE, 104), Some(104));
-        assert_eq!(buffer_bytes(2, VERTEX_SIZE, 103), None);
-        assert_eq!(buffer_bytes(26, 4, 104), Some(104));
-        assert_eq!(buffer_bytes(27, 4, 104), None);
-        assert_eq!(buffer_bytes(0, 4, 104), None);
-        assert_eq!(buffer_bytes(u64::MAX, 4, u64::MAX), None);
-        assert_eq!(buffer_bytes(1, 16, 15), None);
-    }
-
-    #[test]
-    fn packed_arrays_preflight_exact_strides_and_empty_padding() {
-        assert_eq!(packed_bytes([0; 6], 176, 16, 176), Some([176, 16, 16, 16, 16, 16, 16]));
-        assert_eq!(packed_bytes([2; 6], 176, 192, 192), Some([176, 192, 32, 32, 160, 160, 16]));
-        assert!(packed_bytes([0; 6], 175, 16, 176).is_none());
-        assert!(packed_bytes([0; 6], 176, 15, 176).is_none());
-        assert!(packed_bytes([2; 6], 176, 192, 191).is_none());
-        for index in 0..6 {
-            let mut counts = [0; 6];
-            counts[index] = u64::MAX;
-            assert!(packed_bytes(counts, u64::MAX, u64::MAX, u64::MAX).is_none());
-        }
-    }
-
-    #[test]
-    fn predicted_sizes_match_the_real_scene_serializer() {
-        use effectcraft_render::three_d::adv::{Light, Material, ShadowMap, TexInfo};
-        let scene = Scene {
-            materials: vec![Material::default()],
-            textures: vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }],
-            texels: vec![[0.0; 4]],
-            lights: vec![Light {
-                kind: 0,
-                pos: [0.0; 3],
-                dir: [0.0; 3],
-                color: [0.0; 3],
-                cos_inner: 0.0,
-                cos_outer: 0.0,
-                falloff: 0,
-                radius: 0.0,
-                falloff_distance: 0.0,
-                shadow: -1,
-                shadow_darkness: 0.0,
-                shadow_diffusion: 0.0,
-            }],
-            shadows: vec![ShadowMap { view: [[0.0; 4]; 3], focal: 0.0, ortho: false, size: 1, offset: 0, bias: 0.0, radius: 0.0 }],
-            shadow_texels: vec![0.0],
-            ..Scene::default()
-        };
-        for (scene, counts) in [(Scene::default(), [0; 6]), (scene, [1; 6])] {
-            let actual = pack(&scene).map(|bytes| bytes.len() as u64);
-            assert_eq!(Some(actual), packed_bytes(counts, 176, 176, 176));
-        }
-    }
 }
 
 fn storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -244,10 +122,16 @@ impl Pipes {
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 3 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 48, shader_location: 4 },
             ];
-            let make = |transparent: bool| {
-                let blend = transparent.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+            // (transparent, depth only): opaque writes colour and depth; transparent blends
+            // colour; transparent depth writes the camera depth of mostly solid fragments.
+            let make = |transparent: bool, depth_only: bool| {
+                let blend = (transparent && !depth_only).then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(if transparent { "advanced 3d transparent" } else { "advanced 3d opaque" }),
+                    label: Some(match (transparent, depth_only) {
+                        (_, true) => "advanced 3d transparent depth",
+                        (true, false) => "advanced 3d transparent",
+                        (false, false) => "advanced 3d opaque",
+                    }),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &module,
@@ -271,14 +155,18 @@ impl Pipes {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
-                        entry_point: Some("fs"),
+                        entry_point: Some(if depth_only { "fs_depth" } else { "fs" }),
                         compilation_options: Default::default(),
                         targets: &[
-                            Some(wgpu::ColorTargetState { format: COLOR, blend, write_mask: wgpu::ColorWrites::ALL }),
+                            Some(wgpu::ColorTargetState {
+                                format: COLOR,
+                                blend,
+                                write_mask: if depth_only { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                            }),
                             Some(wgpu::ColorTargetState {
                                 format: DEPTH_OUT,
                                 blend: None,
-                                write_mask: if transparent { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                                write_mask: if transparent && !depth_only { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                             }),
                         ],
                     }),
@@ -286,9 +174,10 @@ impl Pipes {
                     cache: None,
                 })
             };
-            let opaque = make(false);
-            let transparent = make(true);
-            (bgl, opaque, transparent)
+            let opaque = make(false, false);
+            let transparent = make(true, false);
+            let transparent_depth = make(true, true);
+            (bgl, opaque, transparent, transparent_depth)
         });
         Pipes { raster, post: Post::new(device) }
     }
@@ -334,6 +223,7 @@ fn pack(s: &Scene) -> [Vec<u8>; 7] {
     // The environment's dominant direction (its shadow's source), for the shadow bias slope,
     // and its key fraction — how much of its light the shadow can remove (shade::env_shadow).
     globals.extend([e.sun[0], e.sun[1], e.sun[2], e.key]);
+    globals.extend([effectcraft_render::three_d::adv::raster::depth_alpha(s), 0.0, 0.0, 0.0]);
     let mats = s.materials.iter().flat_map(|m| {
         let flags = (m.double_sided as u32)
             | (m.unlit as u32) << 1
@@ -448,7 +338,7 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
         return None;
     }
     let p = pipes(g);
-    let Some((bgl, opaque, transparent)) = &p.raster else { return None };
+    let Some((bgl, opaque, transparent, transparent_depth)) = &p.raster else { return None };
     let dev = &g.device;
     let vb: Vec<u8> = s
         .vertices
@@ -525,6 +415,8 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
         }
         if n > s.opaque_count {
             pass.set_pipeline(transparent);
+            pass.draw_indexed(s.opaque_count..n, 0, 0..1);
+            pass.set_pipeline(transparent_depth);
             pass.draw_indexed(s.opaque_count..n, 0, 0..1);
         }
     }
@@ -1048,15 +940,26 @@ pub(crate) fn draw_run(e: &mut Enc, prep: &Prepared, canvas: &GpuImage) -> Optio
 
 /// A layer rendered on its own (`iso`), finished, and hidden where the run's main scene is
 /// nearer (`adv::draw_run`'s 2D compositing path).
-pub(crate) fn occluded(e: &mut Enc, iso: &Resolved, main: &Resolved, encode: bool) -> GpuImage {
+pub(crate) fn occluded(e: &mut Enc, iso: &Resolved, main: &Resolved, encode: bool, part: Part) -> GpuImage {
     let img = finish(e, iso, encode, None);
     let (w, h) = (iso.width, iso.height);
     let out = e.image(w, h);
     let (iv, ov) = (img.texture.create_view(&Default::default()), out.texture.create_view(&Default::default()));
     let b =
         Binds { color: Some(&iv), bufs: [None, Some(&iso.depth), Some(&main.acc), None, Some(&main.depth), None, None], out: Some(&ov), ..Default::default() };
-    dispatch(e, "occlude", [w, h, 0, 0], [0.0; 4], b, pixel_groups(w, h));
+    dispatch(e, "occlude", [w, h, part as u32, 0], [0.0; 4], b, pixel_groups(w, h));
     out
+}
+
+/// Which part of a special layer [`occluded`] keeps (`occlude`'s mode).
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    /// All of it, faded where the main scene is nearer.
+    Faded = 0,
+    /// Only the pixels behind the main scene.
+    Behind = 1,
+    /// Only the pixels in front of it (or where it is empty).
+    Front = 2,
 }
 
 /// Kernels of `sky.wgsl` (the shared compute module).
@@ -1094,4 +997,127 @@ pub(crate) fn wireframe(e: &mut Enc, canvas: &GpuImage, pixels: &[(u32, u32)]) -
     let n = pixels.len() as u32;
     dispatch(e, "wire", [n, 0, 0, 0], [0.0; 4], b, (n.div_ceil(64), 1));
     out
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    fn supported(format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
+        let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        wgpu::TextureFormatFeatures {
+            allowed_usages: if format == DEPTH { rt } else { rt | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC },
+            flags: if format == COLOR { wgpu::TextureFormatFeatureFlags::BLENDABLE } else { wgpu::TextureFormatFeatureFlags::empty() },
+        }
+    }
+
+    fn downlevel() -> wgpu::DownlevelFlags {
+        wgpu::DownlevelFlags::FRAGMENT_STORAGE | wgpu::DownlevelFlags::INDEPENDENT_BLEND
+    }
+
+    #[test]
+    fn matching_raster_capabilities_are_accepted_without_optional_features() {
+        assert!(raster_capability_reason(downlevel(), supported).is_none());
+    }
+
+    #[test]
+    fn fragment_storage_and_independent_blending_are_required() {
+        for flag in [wgpu::DownlevelFlags::FRAGMENT_STORAGE, wgpu::DownlevelFlags::INDEPENDENT_BLEND] {
+            assert!(raster_capability_reason(downlevel() - flag, supported).is_some());
+        }
+    }
+
+    #[test]
+    fn color_and_integer_depth_require_their_actual_texture_usages() {
+        for target in [COLOR, DEPTH_OUT] {
+            for usage in [wgpu::TextureUsages::RENDER_ATTACHMENT, wgpu::TextureUsages::TEXTURE_BINDING, wgpu::TextureUsages::COPY_SRC] {
+                assert!(
+                    raster_capability_reason(downlevel(), |format| {
+                        let mut features = supported(format);
+                        if format == target {
+                            features.allowed_usages.remove(usage);
+                        }
+                        features
+                    })
+                    .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn color_blending_and_depth_attachment_are_required() {
+        for target in [COLOR, DEPTH] {
+            assert!(
+                raster_capability_reason(downlevel(), |format| {
+                    let mut features = supported(format);
+                    if format == target {
+                        if target == COLOR {
+                            features.flags.remove(wgpu::TextureFormatFeatureFlags::BLENDABLE);
+                        } else {
+                            features.allowed_usages.remove(wgpu::TextureUsages::RENDER_ATTACHMENT);
+                        }
+                    }
+                    features
+                })
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn byte_guards_use_each_buffer_stride_and_reject_overflow() {
+        assert_eq!(buffer_bytes(2, VERTEX_SIZE, 104), Some(104));
+        assert_eq!(buffer_bytes(2, VERTEX_SIZE, 103), None);
+        assert_eq!(buffer_bytes(26, 4, 104), Some(104));
+        assert_eq!(buffer_bytes(27, 4, 104), None);
+        assert_eq!(buffer_bytes(0, 4, 104), None);
+        assert_eq!(buffer_bytes(u64::MAX, 4, u64::MAX), None);
+        assert_eq!(buffer_bytes(1, 16, 15), None);
+    }
+
+    #[test]
+    fn packed_arrays_preflight_exact_strides_and_empty_padding() {
+        assert_eq!(packed_bytes([0; 6], 192, 16, 192), Some([192, 16, 16, 16, 16, 16, 16]));
+        assert_eq!(packed_bytes([2; 6], 192, 192, 192), Some([192, 192, 32, 32, 160, 160, 16]));
+        assert!(packed_bytes([0; 6], 191, 16, 192).is_none());
+        assert!(packed_bytes([0; 6], 192, 15, 192).is_none());
+        assert!(packed_bytes([2; 6], 192, 192, 191).is_none());
+        for index in 0..6 {
+            let mut counts = [0; 6];
+            counts[index] = u64::MAX;
+            assert!(packed_bytes(counts, u64::MAX, u64::MAX, u64::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn predicted_sizes_match_the_real_scene_serializer() {
+        use effectcraft_render::three_d::adv::{Light, Material, ShadowMap, TexInfo};
+        let scene = Scene {
+            materials: vec![Material::default()],
+            textures: vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }],
+            texels: vec![[0.0; 4]],
+            lights: vec![Light {
+                kind: 0,
+                pos: [0.0; 3],
+                dir: [0.0; 3],
+                color: [0.0; 3],
+                cos_inner: 0.0,
+                cos_outer: 0.0,
+                falloff: 0,
+                radius: 0.0,
+                falloff_distance: 0.0,
+                shadow: -1,
+                shadow_darkness: 0.0,
+                shadow_diffusion: 0.0,
+            }],
+            shadows: vec![ShadowMap { view: [[0.0; 4]; 3], focal: 0.0, ortho: false, size: 1, offset: 0, bias: 0.0, radius: 0.0 }],
+            shadow_texels: vec![0.0],
+            ..Scene::default()
+        };
+        for (scene, counts) in [(Scene::default(), [0; 6]), (scene, [1; 6])] {
+            let actual = pack(&scene).map(|bytes| bytes.len() as u64);
+            assert_eq!(Some(actual), packed_bytes(counts, 192, 192, 192));
+        }
+    }
 }

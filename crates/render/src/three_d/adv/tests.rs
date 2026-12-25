@@ -232,6 +232,22 @@ fn depth_buffer_keeps_the_nearest_surface() {
     assert!(t.depth[5 * 40 + 35].is_infinite());
 }
 
+/// A see-through surface (a cut-out, text, a layer under 100% opacity) gives its pixels its
+/// depth where it is mostly solid, so depth of field can focus on it; a faint one keeps the
+/// depth of what shows through.
+#[test]
+fn mostly_solid_transparent_surfaces_set_the_depth() {
+    let grey = [0.5, 0.5, 0.5, 1.0];
+    let strong = [1.0, 0.0, 0.0, 0.8];
+    let faint = [0.0, 0.0, 1.0, 0.3];
+    let s = quad_scene(40, 30, &[([0.0, 0.0, 20.0, 30.0], 500.0, grey), ([10.0, 0.0, 30.0, 15.0], 100.0, strong), ([10.0, 15.0, 40.0, 30.0], 200.0, faint)]);
+    let t = raster::render(&s);
+    let d = |x: usize, y: usize| t.depth[y * 40 + x];
+    assert_eq!(d(25, 5), 100.0, "a mostly solid surface over nothing");
+    assert_eq!(d(15, 5), 100.0, "a mostly solid surface in front of an opaque one");
+    assert_eq!(d(15, 20), 500.0, "a faint surface keeps the depth behind it");
+}
+
 #[test]
 fn coverage_is_exact_for_pixel_aligned_quads() {
     // Shared diagonal edges are filled once (top-left rule): exact pixel counts.
@@ -900,6 +916,38 @@ fn depth_of_field_blurs_out_of_focus_surfaces() {
     assert!(var(&blurred) < var(&img) * 0.3, "out of focus: blurred");
 }
 
+/// Focus Distance moves the sharp plane for a layer under 100% opacity too: in focus it stays
+/// crisp, focused far behind it blurs.
+#[test]
+fn focus_distance_focuses_a_see_through_layer() {
+    let (mut p, cid) = project(120, 80);
+    let item = solid(&mut p, [1.0, 1.0, 1.0], 40, 40);
+    add(&mut p, cid, LayerSource::Solid { item }, |l| {
+        l.switches.three_d = true;
+        set(l, "transform/position", Value::Vec3([60.0, 40.0, 0.0]));
+        set(l, "transform/anchor", Value::Vec3([20.0, 20.0, 0.0]));
+        set(l, "transform/opacity", Value::Scalar(90.0));
+    });
+    let comp = p.comp(cid).unwrap().clone();
+    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (120, 80), None);
+    set(&mut cam, "transform/position", Value::Vec3([60.0, 40.0, -400.0]));
+    set(&mut cam, "transform/poi", Value::Vec3([60.0, 40.0, 0.0]));
+    set(&mut cam, "cameraOptions/dof", Value::Bool(true));
+    set(&mut cam, "cameraOptions/aperture", Value::Scalar(60.0));
+    p.comp_mut(cid).unwrap().layers.insert(0, cam);
+    // Pixels of the middle row between the layer's own 90% and nothing: its blurred edges.
+    let soft = |p: &Project| {
+        let img = render(p, cid);
+        (0..img.width).filter(|x| (0.02..0.85).contains(&img.data[(40 * img.width + x) as usize][3])).count()
+    };
+    let focus = |p: &mut Project, d: f64| set(&mut p.comp_mut(cid).unwrap().layers[0], "cameraOptions/focusDistance", Value::Scalar(d));
+    focus(&mut p, 400.0);
+    let sharp = soft(&p);
+    focus(&mut p, 4000.0);
+    let blurred = soft(&p);
+    assert!(blurred > sharp + 4, "focusing away from the layer blurs its edges: {sharp} → {blurred}");
+}
+
 #[test]
 fn extruded_text_renders_as_a_mesh() {
     let (mut p, cid) = project(200, 100);
@@ -1115,6 +1163,71 @@ fn blend_modes_and_occlusion_in_advanced_3d() {
     p.comp_mut(cid).unwrap().layers[1].blend_mode = effectcraft_color::BlendMode::Normal;
     let n = render(&p, cid).data[45 * 120 + 70];
     assert!((n[0] - 0.5).abs() < 0.02 && (n[1] - 0.5).abs() < 0.02, "{n:?}");
+}
+
+/// A layer farther back with a blend mode stays behind the layers in front of it, even where
+/// they are see-through (cut-outs, text, layers under 100% opacity, here 40%): it used to be
+/// blended over the finished scene and showed through them as if it were on top.
+#[test]
+fn a_blended_layer_behind_a_see_through_layer_stays_behind_it() {
+    for front_opacity in [40.0, 80.0] {
+        let (mut p, cid) = project(120, 90);
+        let red = solid(&mut p, [1.0, 0.0, 0.0], 60, 60);
+        let blue = solid(&mut p, [0.0, 0.0, 1.0], 60, 60);
+        // Bottom of the stack and farthest away: a red card in Screen mode.
+        add(&mut p, cid, LayerSource::Solid { item: red }, |l| {
+            l.switches.three_d = true;
+            l.blend_mode = effectcraft_color::BlendMode::Screen;
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, 50.0]));
+            set(l, "transform/anchor", Value::Vec3([30.0, 30.0, 0.0]));
+        });
+        // In front: a see-through blue card.
+        add(&mut p, cid, LayerSource::Solid { item: blue }, |l| {
+            l.switches.three_d = true;
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, -50.0]));
+            set(l, "transform/anchor", Value::Vec3([30.0, 30.0, 0.0]));
+            set(l, "transform/opacity", Value::Scalar(front_opacity));
+        });
+        // Where they overlap the blue card covers its share of the red one (on top, the red
+        // card showed at full strength).
+        let px = render(&p, cid).data[45 * 120 + 60];
+        let k = front_opacity as f32 / 100.0;
+        assert!(px[0] < 1.0 - k + 0.1 && px[2] > k - 0.1, "front at {front_opacity}%: {px:?}");
+    }
+}
+
+/// Many blended layers in front of the scene each still show, also those past the ones whose
+/// front parts are kept between the passes (rendered again).
+#[test]
+fn every_blended_layer_in_front_of_the_scene_shows() {
+    let (mut p, cid) = project(120, 90);
+    let blue = solid(&mut p, [0.0, 0.0, 1.0], 120, 90);
+    // The plain scene: a blue card at the back.
+    add(&mut p, cid, LayerSource::Solid { item: blue }, |l| {
+        l.switches.three_d = true;
+        set(l, "transform/position", Value::Vec3([60.0, 45.0, 100.0]));
+        set(l, "transform/anchor", Value::Vec3([60.0, 45.0, 0.0]));
+        set(l, "transform/scale", Value::Vec3([300.0, 300.0, 100.0]));
+    });
+    // Four small red Screen cards in front, side by side, each nearer than the last.
+    let red = solid(&mut p, [1.0, 0.0, 0.0], 10, 10);
+    for k in 0..4 {
+        add(&mut p, cid, LayerSource::Solid { item: red }, |l| {
+            l.switches.three_d = true;
+            l.blend_mode = effectcraft_color::BlendMode::Screen;
+            set(l, "transform/position", Value::Vec3([15.0 + 25.0 * k as f64, 45.0, -2.0 * k as f64]));
+            set(l, "transform/anchor", Value::Vec3([5.0, 5.0, 0.0]));
+        });
+    }
+    let img = render(&p, cid);
+    for k in 0..4 {
+        let x = 15 + 25 * k;
+        let px = img.data[45 * 120 + x];
+        // On a card the red channel rises; off them it stays blue only.
+        assert!(px[0] > 0.5 && px[2] > 0.5, "card {k}: {px:?}");
+    }
+    let gap = img.data[45 * 120 + 28];
+    assert!(gap[0] < 0.1, "between the cards: {gap:?}");
 }
 
 #[test]
@@ -1755,4 +1868,77 @@ fn environment_shadows_match_the_after_effects_look() {
         let w = (first_below(0.1).unwrap() as f32) - (first_below(0.9).unwrap() as f32);
         assert!(w >= 3.5, "{name}: the edge ramps over {w} px (After Effects' env shadows are soft)");
     }
+}
+
+#[test]
+fn extruded_shape_keeps_its_gradient_fill() {
+    let (mut p, cid) = project(200, 100);
+    add(&mut p, cid, LayerSource::Shape, |l| {
+        l.switches.three_d = true;
+        let mut next = 10_000u64;
+        let ids = &mut build::Ids(&mut next);
+        // A red-to-blue gradient across a square, left to right.
+        let rect = build::shape_rect(ids, [80.0, 80.0], [0.0, 0.0], 0.0);
+        let grad =
+            effectcraft_keyframe::Gradient { colors: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+        let fill = build::shape_gradient_fill(ids, false, [-40.0, 0.0], [40.0, 0.0], grad);
+        let group = build::shape_group(ids, "Group 1", vec![rect, fill]);
+        l.props.sub_mut("contents").unwrap().children.push(group.into());
+        l.props.children.push(build::extrusion_geometry_options(ids).into());
+        set(l, "geometryOptions/extrusionDepth", Value::Scalar(20.0));
+        set(l, "transform/position", Value::Vec3([100.0, 50.0, 0.0]));
+    });
+    let ctx = crate::EvalCtx {
+        project: &p,
+        comp_id: cid,
+        comp: p.comp(cid).unwrap(),
+        time: Tick::ZERO,
+        expr: None,
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let l = &ctx.comp.layers[0];
+    let params = scene::extrusion_params(&ctx, l).unwrap();
+    let meshes = scene::extruded_meshes_skinned(&ctx, l, &params);
+    assert!(!meshes.is_empty() && meshes.iter().all(|m| m.skin.is_some()), "every surface wears the gradient");
+    // The rendered face runs from red on the left to blue on the right.
+    let img = render(&p, cid);
+    let px = |x: usize| img.data[50 * 200 + x];
+    let (left, right) = (px(70), px(130));
+    assert!(left[0] > left[2] && right[2] > right[0], "left {left:?}, right {right:?}");
+}
+
+#[test]
+fn extruded_shape_wears_its_effects() {
+    let (mut p, cid) = project(200, 100);
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    add(&mut p, cid, LayerSource::Shape, |l| {
+        l.switches.three_d = true;
+        let mut next = 10_000u64;
+        let ids = &mut build::Ids(&mut next);
+        let rect = build::shape_rect(ids, [80.0, 80.0], [0.0, 0.0], 0.0);
+        let fill = build::shape_fill(ids, [1.0, 1.0, 1.0, 1.0]);
+        let group = build::shape_group(ids, "Group 1", vec![rect, fill]);
+        l.props.sub_mut("contents").unwrap().children.push(group.into());
+        l.props.children.push(build::extrusion_geometry_options(ids).into());
+        // A red-to-blue Gradient Ramp across the layer, left to right.
+        let mut fx = effectcraft_effects::instantiate(spec, ids, spec.name, [200.0, 100.0]);
+        for (k, v) in [
+            ("start", Value::Vec2([0.0, 50.0])),
+            ("startColor", Value::Color([1.0, 0.0, 0.0, 1.0])),
+            ("end", Value::Vec2([200.0, 50.0])),
+            ("endColor", Value::Color([0.0, 0.0, 1.0, 1.0])),
+        ] {
+            fx.prop_mut(k).unwrap().value = v;
+        }
+        l.props.sub_mut("effects").unwrap().children.push(fx.into());
+        set(l, "geometryOptions/extrusionDepth", Value::Scalar(20.0));
+        set(l, "transform/position", Value::Vec3([100.0, 50.0, 0.0]));
+    });
+    let img = render(&p, cid);
+    let px = |x: usize| img.data[50 * 200 + x];
+    let (left, right) = (px(70), px(130));
+    assert!(left[0] > left[2] && right[2] > right[0], "left {left:?}, right {right:?}");
 }

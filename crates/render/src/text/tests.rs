@@ -1237,6 +1237,7 @@ fn touching_glyphs_join_without_a_seam() {
             apply_fill: true,
             char_index: 0,
             rest: [0.0; 2],
+            align_span: [0.0; 2],
         }
     };
     let draw = |glyphs: Vec<PlacedGlyph>, blend: BlendMode| {
@@ -1308,6 +1309,7 @@ fn faux_bold_under_a_non_uniform_scale() {
         apply_fill: true,
         char_index: 0,
         rest: [0.0; 2],
+        align_span: [0.0; 2],
     };
     let geom = |glyphs| TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend: BlendMode::Normal };
     assert_eq!(runs(&geom(vec![glyph(2.0), glyph(6.0)])).len(), 2, "bold glyphs stretched unevenly are drawn one by one");

@@ -67,7 +67,7 @@ struct Drag {
 
 #[derive(Clone)]
 struct Overlay {
-    key: (u64, u64, i64, u32, String),
+    key: OverlayKey,
     tex: egui::TextureHandle,
     rect: [f64; 4],
 }
@@ -77,15 +77,7 @@ fn c32(c: [f64; 3], a: u8) -> Color32 {
 }
 
 /// Draw the matte overlay of the Roto Brush on `layer` (the panel shows the effect's input).
-pub fn draw_overlay(
-    app: &mut EffectcraftApp,
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    comp: &Comp,
-    layer: &Layer,
-    scale: f64,
-    to_screen: &dyn Fn([f64; 2]) -> Pos2,
-) {
+pub fn draw_overlay(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egui::Painter, layer: &Layer, scale: f64, to_screen: &dyn Fn([f64; 2]) -> Pos2) {
     let Some(idx) = roto_index(layer) else { return };
     let o = app.session.state.roto.clone();
     if o.view == "none" {
@@ -101,119 +93,201 @@ pub fn draw_overlay(
         format!("{}{:?}{:?}{}", o.view, o.overlay_color, o.boundary_color, o.overlay_opacity),
     );
     let id = egui::Id::unique("roto-overlay");
+    let job_id = egui::Id::unique("roto-overlay-job");
+    let failed_id = egui::Id::unique("roto-overlay-failed");
     let cached: Option<Overlay> = ctx.data(|d| d.get_temp(id));
-    let ov = match cached {
-        Some(c) if c.key == key => Some(c),
-        _ => {
-            let ectx = EvalCtx {
-                project: &app.session.project,
-                comp_id: cid,
-                comp,
+    // The overlay renders the layer through its Roto Brush, which can mean segmenting many frames:
+    // that runs on a worker so scrubbing never waits for it. One job at a time; while it runs the
+    // last overlay of this layer stays up, and the newest frame is asked for once it is done.
+    let job: Option<OverlayJob> = ctx.data(|d| d.get_temp(job_id));
+    let done = job.as_ref().and_then(|j| j.result.lock().ok().and_then(|mut r| r.take()));
+    let mut cached = cached;
+    if let Some((jkey, built)) = done {
+        ctx.data_mut(|d| d.remove::<OverlayJob>(job_id));
+        if let Some((img, rect)) = built {
+            let tex = crate::frames::load_fitted(ctx, "roto-overlay", img, egui::TextureOptions::NEAREST);
+            let c = Overlay { key: jkey, tex, rect };
+            ctx.data_mut(|d| d.insert_temp(id, c.clone()));
+            cached = Some(c);
+        } else {
+            // Nothing to show for this key: remember it, so the same work is not started again
+            // on every repaint (an edit, a new frame or new view options make a new key).
+            ctx.data_mut(|d| d.insert_temp(failed_id, jkey));
+        }
+    }
+    let busy = ctx.data(|d| d.get_temp::<OverlayJob>(job_id)).is_some();
+    let failed = ctx.data(|d| d.get_temp::<OverlayKey>(failed_id)).is_some_and(|k| k == key);
+    if !failed && cached.as_ref().is_none_or(|c| c.key != key) {
+        if !busy {
+            let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+            ctx.data_mut(|d| d.insert_temp(job_id, OverlayJob { result: result.clone() }));
+            let w = OverlayWork {
+                project: app.session.project.clone(),
+                footage: app.session.footage.clone(),
+                expr: app.session.expr.clone(),
+                cache: app.session.layer_cache.clone(),
+                cid,
+                layer: layer.id,
                 time,
-                expr: app.session.expr.as_deref(),
-                footage: None,
-                property_overrides: &[],
-                media_overrides: &[],
-                reads: None,
+                idx,
+                scale,
+                opts: o.clone(),
             };
-            let mut r = Renderer::new(&app.session.project, &*app.session.footage, RenderOpts { scale, ..Default::default() });
-            r.expr = app.session.expr.as_deref();
-            r.cache = Some(&app.session.layer_cache);
-            let (Some(inp), Some(out)) = (r.layer_input(&ectx, layer, idx), r.layer_input(&ectx, layer, idx + 1)) else { return };
-            let (w, h) = (inp.img.width as usize, inp.img.height as usize);
-            let a_at = |x: i64, y: i64| -> f32 {
-                // Output pixel at the same layer point.
-                let lx = (x as f64 + 0.5 - inp.offset[0]) / inp.scale;
-                let ly = (y as f64 + 0.5 - inp.offset[1]) / inp.scale;
-                let (ox, oy) = out.to_px([lx, ly]);
-                out.img.get(ox.floor() as i64, oy.floor() as i64)[3]
-            };
-            let alpha: Vec<f32> = (0..w * h).map(|i| a_at((i % w) as i64, (i / w) as i64)).collect();
-            let inside = |x: i64, y: i64| x >= 0 && y >= 0 && x < w as i64 && y < h as i64 && alpha[y as usize * w + x as usize] >= 0.5;
-            let mut px = vec![Color32::TRANSPARENT; w * h];
-            // With several objects the boundary view outlines each in its own colour.
-            let per_object: Vec<(Color32, Vec<bool>)> = match (o.view.as_str(), roto_group(layer)) {
-                ("alphaBoundary", Some(g)) => {
-                    let params = effectcraft_engine::effects::flatten_params(g, &mut |p| p.value.clone());
-                    let size = effectcraft_engine::roto::layer_size(&app.session.project, comp, layer);
-                    let f = fx::frame_of(layer.layer_time(time).seconds(), comp.frame_rate.as_f64());
-                    fx::object_mattes(&params, size, comp.frame_rate.as_f64(), f)
-                        .into_iter()
-                        .map(|(obj, seg)| (object_color(obj, o.boundary_color), object_mask_in_input(&seg, &inp)))
-                        .collect()
+            let repaint = ctx.clone();
+            let k = key.clone();
+            rayon::spawn(move || {
+                let built = w.build();
+                if let Ok(mut r) = result.lock() {
+                    *r = Some((k, built));
                 }
-                _ => vec![],
-            };
-            let bc = c32(o.boundary_color, 255);
-            let oc = c32(o.overlay_color, (o.overlay_opacity / 100.0 * 255.0).clamp(0.0, 255.0) as u8);
-            // View Search Region: the band around the boundary (yellow).
-            let search = roto_group(layer).filter(|g| g.prop("rotoBrushPropagation/viewSearchRegion").is_some_and(|p| p.value.as_bool())).map(|g| {
-                let r = g.prop("rotoBrushPropagation/searchRadius").map(|p| p.value.as_f64()).unwrap_or(15.0) * scale;
-                let bin: Vec<u8> = alpha.iter().map(|a| (*a >= 0.5) as u8).collect();
-                let sd = effectcraft_engine::track::roto::matting::signed_distance(&bin, w, h);
-                (sd, r as f32)
+                repaint.request_repaint();
             });
-            for y in 0..h as i64 {
-                for x in 0..w as i64 {
-                    let i = y as usize * w + x as usize;
-                    let a = alpha[i];
-                    px[i] = match o.view.as_str() {
-                        "alpha" => {
-                            let v = (a.clamp(0.0, 1.0) * 255.0) as u8;
-                            Color32::from_rgb(v, v, v)
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
+    // The current overlay, or the last one of this layer while the current one is worked out.
+    if let Some(ov) = cached.filter(|c| c.key.1 == layer.id.0) {
+        let r = Rect::from_min_max(to_screen([ov.rect[0], ov.rect[1]]), to_screen([ov.rect[2], ov.rect[3]]));
+        painter.image(ov.tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
+
+/// Whether a matte overlay is being worked out on a worker (it shows on a later frame).
+pub fn overlay_busy(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<OverlayJob>(egui::Id::unique("roto-overlay-job"))).is_some()
+}
+
+/// The overlay worked out on a worker: (key, (image, layer-space rect)) once done.
+#[derive(Clone)]
+struct OverlayJob {
+    result: std::sync::Arc<std::sync::Mutex<Option<OverlayDone>>>,
+}
+
+/// A finished overlay job: its key and, unless the layer was gone, the image and its rectangle.
+type OverlayDone = (OverlayKey, Option<(egui::ColorImage, [f64; 4])>);
+
+type OverlayKey = (u64, u64, i64, u32, String);
+
+/// What an overlay job needs, owned so it can run on a worker.
+struct OverlayWork {
+    project: std::sync::Arc<effectcraft_engine::project::Project>,
+    footage: std::sync::Arc<dyn effectcraft_engine::render::FootageSource>,
+    expr: Option<std::sync::Arc<dyn effectcraft_engine::render::ExprHost>>,
+    cache: std::sync::Arc<effectcraft_engine::render::LayerCache>,
+    cid: effectcraft_engine::project::ItemId,
+    layer: effectcraft_engine::project::LayerId,
+    time: effectcraft_engine::time::Tick,
+    idx: usize,
+    scale: f64,
+    opts: effectcraft_engine::roto::RotoOptions,
+}
+
+impl OverlayWork {
+    /// The overlay image (Alpha Boundary, Alpha or Alpha Overlay) and its layer-space rectangle.
+    fn build(&self) -> Option<(egui::ColorImage, [f64; 4])> {
+        let o = &self.opts;
+        let (scale, time, idx) = (self.scale, self.time, self.idx);
+        let comp = self.project.comp(self.cid)?;
+        let layer = comp.layer(self.layer)?;
+        let ectx = EvalCtx {
+            project: &self.project,
+            comp_id: self.cid,
+            comp,
+            time,
+            expr: self.expr.as_deref(),
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        let mut r = Renderer::new(&self.project, &*self.footage, RenderOpts { scale, ..Default::default() });
+        r.expr = self.expr.as_deref();
+        r.cache = Some(&self.cache);
+        let (Some(inp), Some(out)) = (r.layer_input(&ectx, layer, idx), r.layer_input(&ectx, layer, idx + 1)) else { return None };
+        let (w, h) = (inp.img.width as usize, inp.img.height as usize);
+        let a_at = |x: i64, y: i64| -> f32 {
+            // Output pixel at the same layer point.
+            let lx = (x as f64 + 0.5 - inp.offset[0]) / inp.scale;
+            let ly = (y as f64 + 0.5 - inp.offset[1]) / inp.scale;
+            let (ox, oy) = out.to_px([lx, ly]);
+            out.img.get(ox.floor() as i64, oy.floor() as i64)[3]
+        };
+        let alpha: Vec<f32> = (0..w * h).map(|i| a_at((i % w) as i64, (i / w) as i64)).collect();
+        let inside = |x: i64, y: i64| x >= 0 && y >= 0 && x < w as i64 && y < h as i64 && alpha[y as usize * w + x as usize] >= 0.5;
+        let mut px = vec![Color32::TRANSPARENT; w * h];
+        // With several objects the boundary view outlines each in its own colour.
+        let per_object: Vec<(Color32, Vec<bool>)> = match (o.view.as_str(), roto_group(layer)) {
+            ("alphaBoundary", Some(g)) => {
+                let params = effectcraft_engine::effects::flatten_params(g, &mut |p| p.value.clone());
+                let size = effectcraft_engine::roto::layer_size(&self.project, comp, layer);
+                let f = fx::frame_of(layer.layer_time(time).seconds(), comp.frame_rate.as_f64());
+                fx::object_mattes(&params, size, comp.frame_rate.as_f64(), f)
+                    .into_iter()
+                    .map(|(obj, seg)| (object_color(obj, o.boundary_color), object_mask_in_input(&seg, &inp)))
+                    .collect()
+            }
+            _ => vec![],
+        };
+        let bc = c32(o.boundary_color, 255);
+        let oc = c32(o.overlay_color, (o.overlay_opacity / 100.0 * 255.0).clamp(0.0, 255.0) as u8);
+        // View Search Region: the band around the boundary (yellow).
+        let search = roto_group(layer).filter(|g| g.prop("rotoBrushPropagation/viewSearchRegion").is_some_and(|p| p.value.as_bool())).map(|g| {
+            let r = g.prop("rotoBrushPropagation/searchRadius").map(|p| p.value.as_f64()).unwrap_or(15.0) * scale;
+            let bin: Vec<u8> = alpha.iter().map(|a| (*a >= 0.5) as u8).collect();
+            let sd = effectcraft_engine::track::roto::matting::signed_distance(&bin, w, h);
+            (sd, r as f32)
+        });
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                let i = y as usize * w + x as usize;
+                let a = alpha[i];
+                px[i] = match o.view.as_str() {
+                    "alpha" => {
+                        let v = (a.clamp(0.0, 1.0) * 255.0) as u8;
+                        Color32::from_rgb(v, v, v)
+                    }
+                    "alphaOverlay" if a < 0.5 => oc,
+                    "alphaOverlay" => Color32::TRANSPARENT,
+                    _ => {
+                        let me = a >= 0.5;
+                        let edge = me && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| !inside(x + dx, y + dy));
+                        if per_object.is_empty() {
+                            if edge { bc } else { Color32::TRANSPARENT }
+                        } else {
+                            // the outline of every object whose own matte has an edge here
+                            let inside_of = |m: &Vec<bool>, x: i64, y: i64| {
+                                x >= 0
+                                    && y >= 0
+                                    && x < w as i64
+                                    && y < h as i64
+                                    && (y as usize)
+                                        .checked_mul(w)
+                                        .and_then(|row| row.checked_add(x as usize))
+                                        .and_then(|index| m.get(index))
+                                        .copied()
+                                        .unwrap_or(false)
+                            };
+                            per_object
+                                .iter()
+                                .rev()
+                                .find(|(_, m)| inside_of(m, x, y) && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| !inside_of(m, x + dx, y + dy)))
+                                .map_or(Color32::TRANSPARENT, |(c, _)| *c)
                         }
-                        "alphaOverlay" if a < 0.5 => oc,
-                        "alphaOverlay" => Color32::TRANSPARENT,
-                        _ => {
-                            let me = a >= 0.5;
-                            let edge = me && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| !inside(x + dx, y + dy));
-                            if per_object.is_empty() {
-                                if edge { bc } else { Color32::TRANSPARENT }
-                            } else {
-                                // the outline of every object whose own matte has an edge here
-                                let inside_of = |m: &Vec<bool>, x: i64, y: i64| {
-                                    x >= 0
-                                        && y >= 0
-                                        && x < w as i64
-                                        && y < h as i64
-                                        && (y as usize)
-                                            .checked_mul(w)
-                                            .and_then(|row| row.checked_add(x as usize))
-                                            .and_then(|index| m.get(index))
-                                            .copied()
-                                            .unwrap_or(false)
-                                };
-                                per_object
-                                    .iter()
-                                    .rev()
-                                    .find(|(_, m)| {
-                                        inside_of(m, x, y) && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| !inside_of(m, x + dx, y + dy))
-                                    })
-                                    .map_or(Color32::TRANSPARENT, |(c, _)| *c)
-                            }
-                        }
-                    };
-                    if let Some((sd, r)) = &search {
-                        let d = sd[i].abs();
-                        if (d - r).abs() < 0.75 {
-                            px[i] = Color32::from_rgb(255, 220, 0);
-                        }
+                    }
+                };
+                if let Some((sd, r)) = &search {
+                    let d = sd[i].abs();
+                    if (d - r).abs() < 0.75 {
+                        px[i] = Color32::from_rgb(255, 220, 0);
                     }
                 }
             }
-            let img = egui::ColorImage { size: [w, h], pixels: px, source_size: egui::Vec2::new(w as f32, h as f32) };
-            let x0 = -inp.offset[0] / inp.scale;
-            let y0 = -inp.offset[1] / inp.scale;
-            let rect = [x0, y0, x0 + w as f64 / inp.scale, y0 + h as f64 / inp.scale];
-            let tex = crate::frames::load_fitted(ctx, "roto-overlay", img, egui::TextureOptions::NEAREST);
-            let c = Overlay { key, tex, rect };
-            ctx.data_mut(|d| d.insert_temp(id, c.clone()));
-            Some(c)
         }
-    };
-    if let Some(ov) = ov {
-        let r = Rect::from_min_max(to_screen([ov.rect[0], ov.rect[1]]), to_screen([ov.rect[2], ov.rect[3]]));
-        painter.image(ov.tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let img = egui::ColorImage { size: [w, h], pixels: px, source_size: egui::Vec2::new(w as f32, h as f32) };
+        let x0 = -inp.offset[0] / inp.scale;
+        let y0 = -inp.offset[1] / inp.scale;
+        let rect = [x0, y0, x0 + w as f64 / inp.scale, y0 + h as f64 / inp.scale];
+        Some((img, rect))
     }
 }
 
@@ -416,20 +490,66 @@ pub fn span_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
 }
 
 /// View-mode toggles and Freeze / Propagate buttons in the Layer panel's bottom bar, from `x`.
+/// The Roto Brush view: a menu (None, Alpha, Boundary, Overlay) in one slot of the bar.
+fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, at: Pos2) {
+    let t = app.tokens;
+    const VIEWS: [(&str, &str); 4] = [("none", "None"), ("alpha", "Alpha"), ("alphaBoundary", "Boundary"), ("alphaOverlay", "Overlay")];
+    let view = app.session.state.roto.view.clone();
+    let cur = VIEWS.iter().position(|(id, _)| *id == view).unwrap_or(0);
+    let r = Rect::from_min_size(at, vec2(132.0, 20.0));
+    let label = tr_args("Show: {}", &[&tr(VIEWS[cur].1)]);
+    let pop = egui::Id::unique("roto-view-pop");
+    if widgets::dropdown(ui, r, &label, &t, egui::Id::unique("roto-view")).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    app.auto.add("layerPanel.roto.view", r, &label);
+    let names: Vec<String> = VIEWS.iter().map(|(_, n)| tr(n).to_string()).collect();
+    if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &names, Some(cur)) {
+        let _ = app.session.execute("roto.options", json!({"view": VIEWS[i].0}));
+    }
+}
+
+/// The current object (strokes go to it) as a menu: the objects with strokes, the one being drawn, and a new one.
+fn object_menu(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    r: Rect,
+    objects: &[u32],
+    strokes: usize,
+    uid: effectcraft_engine::project::Uid,
+) {
+    let t = app.tokens;
+    let current = app.session.state.roto.object;
+    let mut all = objects.to_vec();
+    if !all.contains(&current) {
+        all.push(current);
+        all.sort_unstable();
+    }
+    let label = if strokes == 0 { tr_args("Object {}", &[&(current + 1)]) } else { tr_args("Object {} ({})", &[&(current + 1), &strokes]) };
+    let pop = egui::Id::unique(("roto-object-pop", uid));
+    if widgets::dropdown(ui, r, &format!("   {label}"), &t, egui::Id::unique(("roto-object", uid))).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    p.circle_filled(pos2(r.min.x + 9.0, r.center().y), 4.0, object_color(current, app.session.state.roto.boundary_color));
+    app.auto.add("layerPanel.roto.object", r, &label);
+    let mut names: Vec<String> = all.iter().map(|o| tr_args("Object {}", &[&(o + 1)]).to_string()).collect();
+    names.push("-".into());
+    names.push(tr("New Object").to_string());
+    let picked = all.iter().position(|o| *o == current);
+    let next = all.iter().copied().max().map_or(0, |m| m + 1);
+    // `popup_menu` counts the separator as an entry.
+    if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &names, picked) {
+        let o = all.get(i).copied().unwrap_or(next);
+        let _ = app.session.execute("roto.options", json!({"object": o}));
+    }
+}
+
 pub fn bar_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, bar: Rect, x: f32, layer: &Layer) {
     let t = app.tokens;
     let mut x = x;
-    let view = app.session.state.roto.view.clone();
-    for (id, label) in [("alpha", tr("Alpha")), ("alphaBoundary", tr("Boundary")), ("alphaOverlay", tr("Overlay"))] {
-        let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(66.0, 20.0));
-        let on = view == id;
-        if widgets::text_button(ui, r, label, on, &t, egui::Id::unique(("roto-view", id))).clicked() {
-            let v = if on { "none" } else { id };
-            let _ = app.session.execute("roto.options", json!({"view": v}));
-        }
-        app.auto.add(&format!("layerPanel.roto.view.{id}"), r, label);
-        x += 70.0;
-    }
+    view_menu(app, ui, pos2(x, bar.center().y - 10.0));
+    x += 136.0;
     let Some(g) = roto_group(layer) else { return };
     let uid = g.uid;
     let params = effectcraft_engine::effects::flatten_params(g, &mut |p| p.value.clone());
@@ -449,30 +569,10 @@ pub fn bar_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     // Objects: strokes belong to the current object; with a tracker each is followed on its own and the mattes are united.
     let objects = fx::data(&params).objects();
     let current = app.session.state.roto.object;
-    let known = objects.contains(&current);
-    let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(104.0, 20.0));
     let strokes = fx::data(&params).strokes.iter().filter(|st| st.object == current && st.kind.is_segmentation()).count();
-    let label = if strokes == 0 { tr_args("Object {}", &[&(current + 1)]) } else { tr_args("Object {} ({})", &[&(current + 1), &strokes]) };
-    if widgets::text_button(ui, r, &label, false, &t, egui::Id::unique(("roto-object", uid))).clicked() {
-        // cycle through the objects that have strokes (and the empty one being drawn)
-        let mut all = objects.clone();
-        if !known {
-            all.push(current);
-            all.sort_unstable();
-        }
-        let next = all.iter().copied().find(|o| *o > current).or_else(|| all.first().copied()).unwrap_or(0);
-        let _ = app.session.execute("roto.options", json!({"object": next}));
-    }
-    p.circle_filled(pos2(r.min.x + 9.0, r.center().y), 4.0, object_color(current, app.session.state.roto.boundary_color));
-    app.auto.add("layerPanel.roto.object", r, &label);
-    x += 108.0;
-    let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(26.0, 20.0));
-    if widgets::text_button(ui, r, "+", false, &t, egui::Id::unique(("roto-object-new", uid))).clicked() {
-        let next = objects.iter().copied().chain([current]).max().map_or(0, |m| m + 1);
-        let _ = app.session.execute("roto.options", json!({"object": next}));
-    }
-    app.auto.add("layerPanel.roto.newObject", r, "New object");
-    x += 30.0;
+    let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(112.0, 20.0));
+    object_menu(app, ui, p, r, &objects, strokes, uid);
+    x += 116.0;
     // remove the current object's strokes (the object stays selected; with none left it is simply empty)
     if strokes > 0 {
         let r = Rect::from_min_size(pos2(x, bar.center().y - 10.0), vec2(26.0, 20.0));
@@ -495,6 +595,90 @@ pub fn bar_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
             p.text(pos2(r.max.x + 8.0, bar.center().y), Align2::LEFT_CENTER, pr.banner(), Tokens::ui(11.5), t.text_dim);
         }
     }
+}
+
+/// What the Layer panel's Roto Brush badge says (see [`status_badge`]).
+#[derive(Clone, Debug, PartialEq)]
+enum Badge {
+    /// A propagation or freeze job on this layer: percent, frames done, frames in all.
+    Working { freeze: bool, pc: u64, done: u64, total: u64 },
+    /// Strokes changed: a propagation is about to start.
+    Queued,
+    /// The outline of this frame is being worked out.
+    Outline,
+    /// Frames of the span with a matte, of all its frames, and the span's first and last frame.
+    Idle { done: usize, total: usize, first: i64, last: i64 },
+}
+
+/// The Roto Brush status in the top-right corner of the layer's picture in the Layer panel: a
+/// spinner and percentage while the matte is being worked out, else how much of the span has one,
+/// so it is clear whether the whole clip has been analyzed.
+pub fn status_badge(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egui::Painter, picture: Rect, layer: &Layer) {
+    let Some(g) = roto_group(layer) else { return };
+    let Some(cid) = app.session.active_comp_id() else { return };
+    let uid = g.uid;
+    let params = effectcraft_engine::effects::flatten_params(g, &mut |p| p.value.clone());
+    if fx::data(&params).strokes.is_empty() {
+        return;
+    }
+    let mine = app.session.roto_target().is_some_and(|(c, l, u, _)| c == cid && l == layer.id && u == uid);
+    let badge = match app.session.roto_progress() {
+        Some(pr) if mine && app.session.is_roto_running() => Badge::Working {
+            freeze: pr.task == Some(effectcraft_engine::roto::RotoTask::Freeze),
+            pc: (100 * pr.done).checked_div(pr.total).unwrap_or(0),
+            done: pr.done,
+            total: pr.total,
+        },
+        _ if app.session.roto_pending.contains(&(cid, layer.id, uid)) => Badge::Queued,
+        _ if overlay_busy(ctx) => Badge::Outline,
+        _ => {
+            // Which frames have a matte: looked up at most twice a second (it hashes every frame's chain).
+            let id = egui::Id::unique(("roto-badge-computed", layer.id.0, uid));
+            let now = ctx.input(|i| i.time);
+            let stale = ctx.data(|d| d.get_temp::<(f64, u64, Badge)>(id)).filter(|(at, rev, _)| now - at < 0.5 && *rev == app.session.revision);
+            match stale {
+                Some((_, _, b)) => b,
+                None => {
+                    let computed = app.session.roto_computed(cid, layer.id, uid);
+                    let (first, last) = (computed.keys().next().copied().unwrap_or(0), computed.keys().next_back().copied().unwrap_or(0));
+                    let b = Badge::Idle { done: computed.values().filter(|c| **c).count(), total: computed.len(), first, last };
+                    ctx.data_mut(|d| d.insert_temp(id, (now, app.session.revision, b.clone())));
+                    b
+                }
+            }
+        }
+    };
+    let t = app.tokens;
+    let (text, spin, colour) = match &badge {
+        Badge::Working { freeze: true, pc, .. } => (tr_args("Freezing… {}%", &[pc]), true, t.text),
+        Badge::Working { pc, done, total, .. } => (tr_args("Analyzing… {}% ({} of {} frames)", &[pc, done, total]), true, t.text),
+        Badge::Queued => (tr("Starting analysis…").to_string(), true, t.text),
+        Badge::Outline => (tr("Updating outline…").to_string(), true, t.text_dim),
+        Badge::Idle { total: 0, .. } => return,
+        Badge::Idle { done, total, first, last } if done == total => (tr_args("✓ Analyzed frames {}–{}", &[first, last]), false, t.text_dim),
+        Badge::Idle { done, total, .. } => (tr_args("{} of {} frames analyzed", &[done, total]), false, t.text_dim),
+    };
+    if spin {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let font = Tokens::ui(11.0);
+    let galley = painter.layout_no_wrap(text.clone(), font, colour);
+    let pad = 6.0;
+    let spin_w = if spin { 14.0 } else { 0.0 };
+    let size = vec2(galley.size().x + pad * 2.0 + spin_w, galley.size().y + pad * 1.4);
+    let anchor = picture.intersect(painter.clip_rect()).right_top() + vec2(-8.0, 8.0);
+    let r = Rect::from_min_size(pos2(anchor.x - size.x, anchor.y), size);
+    painter.rect_filled(r, 4.0, t.panel_bg.gamma_multiply(0.85));
+    painter.rect_stroke(r, 4.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
+    if spin {
+        // A turning arc.
+        let c = pos2(r.min.x + pad + 5.0, r.center().y);
+        let a0 = ctx.input(|i| i.time) as f32 * 6.0;
+        let pts: Vec<Pos2> = (0..=16).map(|k| a0 + k as f32 / 16.0 * 4.4).map(|a| c + vec2(a.cos(), a.sin()) * 5.0).collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, t.accent)));
+    }
+    painter.galley(pos2(r.min.x + pad + spin_w, r.min.y + pad * 0.7), galley, colour);
+    app.auto.add("layerPanel.roto.status", r, &text);
 }
 
 #[cfg(test)]

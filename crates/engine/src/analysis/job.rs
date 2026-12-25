@@ -11,6 +11,20 @@ use effectcraft_project::{ItemId, LayerId};
 
 use crate::tracking::lock;
 
+/// Cores a background analysis leaves free, so scrubbing and the interface stay smooth while it runs.
+const FREE_CORES: usize = 2;
+
+/// The thread pool background analyses run their parallel work in: every core but [`FREE_CORES`]
+/// (at least one). `None` where a pool can't be made (the work then uses the global pool).
+fn analysis_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        rayon::ThreadPoolBuilder::new().num_threads(cores.saturating_sub(FREE_CORES).max(1)).thread_name(|i| format!("analysis-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
 /// An analysis's live progress, which says when the worker is done.
 pub trait Progress: Clone {
     fn finished(&self) -> bool;
@@ -66,8 +80,17 @@ impl<P: Progress, R, K> Job<P, R, K> {
         if wait || cfg!(target_arch = "wasm32") {
             crate::offload::run_or_queue(work(sh));
         } else {
-            self.thread =
-                Some(std::thread::Builder::new().name(name.into()).spawn(move || effectcraft_render::passes::block_on(work(sh))).map_err(|e| e.to_string())?);
+            // In the analysis pool, which leaves cores to the viewer and the interface.
+            let run = move || effectcraft_render::passes::block_on(work(sh));
+            self.thread = Some(
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || match analysis_pool() {
+                        Some(pool) => pool.install(run),
+                        None => run(),
+                    })
+                    .map_err(|e| e.to_string())?,
+            );
         }
         Ok(self)
     }

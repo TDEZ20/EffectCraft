@@ -623,5 +623,88 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("keys.timeReverse", "Time-Reverse Keyframes", ["Animation", "Keyframe Assistant"], None, "{}", has_keys, time_reverse),
         query!("keys.info", "Keyframe Info", "{keys?: [{layer, prop, time}]}", info),
+        cmd!(
+            "keys.applyEaseCurve",
+            "Apply Ease Curve",
+            [],
+            None,
+            "{curve: [x1, y1, x2, y2] | \"cubic-bezier(x1, y1, x2, y2)\", which?: both|in|out, merge?}",
+            has_keys,
+            apply_ease_curve
+        ),
+        query!("keys.easeCurve", "Ease Curve of Selected Keyframes", "{}", ease_curve),
     ]
+}
+
+fn curve_p(p: &Value) -> Option<effectcraft_keyframe::EaseCurve> {
+    match p.get("curve")? {
+        Value::String(t) => effectcraft_keyframe::parse_curve(t),
+        Value::Array(a) => {
+            let nums: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+            effectcraft_keyframe::parse_curve(&nums.iter().map(f64::to_string).collect::<Vec<_>>().join(","))
+        }
+        _ => None,
+    }
+}
+
+/// Selected keys as (layer, property) → sorted key indices.
+fn selected_key_indices(s: &Session, comp: &effectcraft_project::Comp) -> std::collections::BTreeMap<(LayerId, Uid), Vec<usize>> {
+    let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<usize>> = Default::default();
+    for k in &s.state.selected_keys {
+        if let Some(i) = comp.layer(k.layer).and_then(|l| l.props.find(k.prop)).and_then(|pr| key_at(&pr.keys, k.time)) {
+            groups.entry((k.layer, k.prop)).or_default().push(i);
+        }
+    }
+    for v in groups.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    groups
+}
+
+/// Shape the ease on each side of every selected key with one cubic Bézier curve: a key's
+/// outgoing side from the curve's first handle, its incoming side from the second, scaled to
+/// each segment's own change and duration.
+fn apply_ease_curve(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "keys.applyEaseCurve";
+    let curve = curve_p(p).ok_or_else(|| bad(CMD, "`curve` must be four numbers or cubic-bezier(x1, y1, x2, y2) text"))?;
+    let which = str_p(p, "which").unwrap_or("both").to_string();
+    let (out, inn) = (which != "in", which != "out");
+    let cid = comp_id(s, p)?;
+    let groups = selected_key_indices(s, s.project.comp(cid).ok_or(EngineError::NoComp)?);
+    s.edit("Apply Ease Curve", merge_p(p), |proj, _| {
+        let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        let mut sides = 0usize;
+        for ((lid, uid), idx) in groups {
+            let Some(layer) = comp.layer_mut(lid).filter(|l| !l.switches.locked) else { continue };
+            let Some(pr) = layer.props.find_mut(uid) else { continue };
+            let spatial = pr.spatial;
+            for i in idx {
+                if out && i + 1 < pr.keys.len() && effectcraft_keyframe::apply_curve_to_segment(&mut pr.keys, i, spatial, curve, true, false) {
+                    sides += 1;
+                }
+                if inn && i > 0 && effectcraft_keyframe::apply_curve_to_segment(&mut pr.keys, i - 1, spatial, curve, false, true) {
+                    sides += 1;
+                }
+            }
+        }
+        Ok(json!({"sides": sides, "curve": curve}))
+    })
+}
+
+/// The ease of the first selected key's outgoing segment (its incoming one for a last key) as a
+/// cubic Bézier, or null when it has none (held, unchanging or a single key).
+fn ease_curve(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    for ((lid, uid), idx) in selected_key_indices(s, comp) {
+        let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) else { continue };
+        for i in idx {
+            let seg = if i + 1 < pr.keys.len() { Some(i) } else { i.checked_sub(1) };
+            if let Some(c) = seg.and_then(|seg| effectcraft_keyframe::segment_curve(&pr.keys, seg, pr.spatial)) {
+                return Ok(json!({"curve": c, "css": effectcraft_keyframe::format_curve(c)}));
+            }
+        }
+    }
+    Ok(Value::Null)
 }

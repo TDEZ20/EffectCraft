@@ -18,6 +18,8 @@ struct Globals {
     env2: vec4<f32>,
     // the environment's dominant direction (its shadow's source)
     env_sun: vec4<f32>,
+    // x: the alpha from which a transparent fragment sets the depth (`raster::depth_alpha`)
+    depth_alpha: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -455,6 +457,23 @@ fn shadow_only_amount(unlit: bool, normal: vec3<f32>, front: bool, pos: vec3<f32
 
 @fragment
 fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    return shade_fragment(i, front);
+}
+
+// The transparent triangles again, writing only camera depth where a fragment is mostly solid
+// (alpha ≥ `g.depth_alpha.x`: 0.5, or any visible fragment in a run split for blend modes, the
+// CPU's `raster::depth_alpha`), so depth of field focuses on cut-outs, text and layers under
+// 100% opacity. Drawn back to front: the nearest such fragment wins.
+@fragment
+fn fs_depth(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    let out = shade_fragment(i, front);
+    if (out.color.a < g.depth_alpha.x) {
+        discard;
+    }
+    return out;
+}
+
+fn shade_fragment(i: VOut, front: bool) -> FOut {
     let mb = i.material * MAT_STRIDE;
     let m0 = materials[mb];
     let m1 = materials[mb + 1u];

@@ -10,6 +10,7 @@ pub mod delete_items;
 pub mod dialogs;
 pub mod dialogs_3d;
 pub(crate) mod drag_preview;
+pub mod ease_curves;
 pub mod effect_controls;
 pub mod effects_presets;
 pub mod essential;
@@ -46,6 +47,7 @@ pub mod project;
 pub mod properties;
 pub mod puppet_tool;
 pub mod purge_confirm;
+pub mod quick_tools;
 pub mod render_queue;
 pub mod roto_tool;
 pub mod rq_templates;
@@ -303,6 +305,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rec
         PanelKind::Wiggler => scrolled(app, ui, p, rect, anim_tools::wiggler),
         PanelKind::Smoother => scrolled(app, ui, p, rect, anim_tools::smoother),
         PanelKind::MotionSketch => scrolled(app, ui, p, rect, anim_tools::motion_sketch),
+        PanelKind::EaseCurves => ease_curves::show(app, ui, rect),
+        PanelKind::QuickTools => quick_tools::show(app, ui, rect),
         PanelKind::RenderQueue => render_queue::show(app, ui, rect),
         PanelKind::Tracker => scrolled(app, ui, p, rect, tracker::show),
         PanelKind::Layer => layer_panel::show(app, ui, rect),

@@ -13,6 +13,8 @@ pub enum FileDialog {
     OpenProject,
     /// A folder.
     Folder,
+    /// One or more folders (Cmd/Ctrl-click to choose several).
+    Folders,
     /// A file (several when `many`) a script asks for (`File.openDialog`, #2778): the script's
     /// filter named `label` with these extensions (none: every file), and `any`: every file
     /// besides (the filter's `*.*`).

@@ -16,13 +16,24 @@ use rayon::prelude::*;
 use super::scene::{EnvInfo, Scene, ShadowMap, Vertex};
 use super::shade::{Frag, sample, shade};
 
+/// A transparent fragment at least this opaque gives its pixel its depth (the GPU's
+/// `fs_depth` uses the same threshold, from [`depth_alpha`]).
+pub const TRANSPARENT_DEPTH_ALPHA: f32 = 0.5;
+/// The threshold in a [`Scene::split_depth`] scene: any visible fragment.
+pub const SPLIT_DEPTH_ALPHA: f32 = 0.02;
+
+/// The alpha from which a transparent fragment of `s` sets its pixel's depth.
+pub fn depth_alpha(s: &Scene) -> f32 {
+    if s.split_depth { SPLIT_DEPTH_ALPHA } else { TRANSPARENT_DEPTH_ALPHA }
+}
+
 /// A rendered target at raster size.
 pub struct Target {
     pub width: u32,
     pub height: u32,
     /// Premultiplied linear RGBA.
     pub color: Vec<[f32; 4]>,
-    /// Camera-space depth of the nearest opaque surface (∞ where empty).
+    /// Camera-space depth of the nearest opaque or mostly solid surface (∞ where empty).
     pub depth: Vec<f32>,
 }
 
@@ -237,6 +248,7 @@ pub fn render(s: &Scene) -> Target {
     let cam_z = |p: [f32; 3]| view[2][0] * p[0] + view[2][1] * p[1] + view[2][2] * p[2] + view[2][3];
     let mut color = vec![[0.0f32; 4]; w * h];
     let mut depth = vec![f32::INFINITY; w * h];
+    let depth_from = depth_alpha(s);
     color.par_chunks_mut(w * BAND as usize).zip(depth.par_chunks_mut(w * BAND as usize)).enumerate().for_each(|(band, (crow, drow))| {
         let y0 = band as i32 * BAND;
         let rows = crow.len() / w;
@@ -311,11 +323,17 @@ pub fn render(s: &Scene) -> Target {
                     if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5)
                         && z > vis[i].1
                         && z <= 1.0
-                        && let Some(c) = shade(s, &frag(s, t, l))
                     {
+                        let f = frag(s, t, l);
+                        let Some(c) = shade(s, &f) else { continue };
                         let d = crow[i];
                         let k = 1.0 - c[3];
                         crow[i] = [c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k];
+                        // A mostly solid fragment is what the pixel shows: its depth (nearest last,
+                        // back to front) is the one depth of field focuses on.
+                        if c[3] >= depth_from {
+                            drow[i] = cam_z(f.pos);
+                        }
                     }
                 }
             }

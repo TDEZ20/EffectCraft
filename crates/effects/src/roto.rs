@@ -219,39 +219,167 @@ pub fn frame_of(t: f64, fps: f64) -> i64 {
 
 // derived-data cache
 
+/// Segmentations by (chain key, scale): the recent ones ready to use, older ones run-length
+/// encoded (a 4K matte is 16 MB as planes and tens of KB encoded), so far more frames stay in
+/// memory for the same budget.
 struct SegCache {
-    map: HashMap<(u64, u64), Arc<FrameSeg>>,
-    order: VecDeque<(u64, u64)>,
-    bytes: usize,
+    hot: HashMap<(u64, u64), Arc<FrameSeg>>,
+    hot_order: VecDeque<(u64, u64)>,
+    hot_bytes: usize,
+    cold: HashMap<(u64, u64), Arc<[u8]>>,
+    cold_order: VecDeque<(u64, u64)>,
+    cold_bytes: usize,
+    /// Bumped when entries are dropped: an encoding made before then is not kept.
+    generation: u64,
+    /// The budgets of the two tiers.
+    limits: (usize, usize),
 }
 
-const CACHE_BYTES: usize = 768 << 20;
+impl Default for SegCache {
+    fn default() -> Self {
+        SegCache::with_limits(HOT_BYTES, COLD_BYTES)
+    }
+}
+
+/// Decoded segmentations (about six 4K frames), then encoded ones. With the pass's frame
+/// memory, a Roto Brush pass stays near 1 GB.
+const HOT_BYTES: usize = 128 << 20;
+const COLD_BYTES: usize = 192 << 20;
+
+fn seg_bytes(s: &FrameSeg) -> usize {
+    s.matte.len() + s.refine.len()
+}
+
+impl SegCache {
+    fn with_limits(hot: usize, cold: usize) -> Self {
+        SegCache {
+            hot: HashMap::new(),
+            hot_order: VecDeque::new(),
+            hot_bytes: 0,
+            cold: HashMap::new(),
+            cold_order: VecDeque::new(),
+            cold_bytes: 0,
+            generation: 0,
+            limits: (hot, cold),
+        }
+    }
+
+    /// Put `seg` among the decoded ones; returns those pushed out (to encode, outside the lock).
+    fn put_hot(&mut self, k: (u64, u64), seg: Arc<FrameSeg>) -> Vec<((u64, u64), Arc<FrameSeg>)> {
+        if self.hot.contains_key(&k) {
+            return vec![];
+        }
+        self.hot_bytes += seg_bytes(&seg);
+        self.hot.insert(k, seg);
+        self.hot_order.push_back(k);
+        let mut out = vec![];
+        while self.hot_bytes > self.limits.0 {
+            let Some(old) = self.hot_order.pop_front() else { break };
+            if let Some(s) = self.hot.remove(&old) {
+                self.hot_bytes -= seg_bytes(&s);
+                out.push((old, s));
+            }
+        }
+        out
+    }
+
+    fn put_cold(&mut self, k: (u64, u64), bytes: Arc<[u8]>) {
+        if self.hot.contains_key(&k) || self.cold.contains_key(&k) || bytes.is_empty() {
+            return;
+        }
+        self.cold_bytes += bytes.len();
+        self.cold.insert(k, bytes);
+        self.cold_order.push_back(k);
+        while self.cold_bytes > self.limits.1 {
+            let Some(old) = self.cold_order.pop_front() else { break };
+            if let Some(b) = self.cold.remove(&old) {
+                self.cold_bytes -= b.len();
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        let generation = self.generation + 1;
+        *self = SegCache { generation, ..SegCache::with_limits(self.limits.0, self.limits.1) };
+    }
+
+    fn forget(&mut self, gone: impl Fn(&(u64, u64)) -> bool) {
+        self.generation += 1;
+        let SegCache { hot, hot_order, hot_bytes, cold, cold_order, cold_bytes, .. } = self;
+        hot.retain(|k, s| {
+            !gone(k) || {
+                *hot_bytes -= seg_bytes(s);
+                false
+            }
+        });
+        cold.retain(|k, b| {
+            !gone(k) || {
+                *cold_bytes -= b.len();
+                false
+            }
+        });
+        hot_order.retain(|k| !gone(k));
+        cold_order.retain(|k| !gone(k));
+    }
+}
 
 fn cache() -> &'static Mutex<SegCache> {
     static C: OnceLock<Mutex<SegCache>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(SegCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }))
+    C.get_or_init(|| Mutex::new(SegCache::default()))
+}
+
+fn lock_cache() -> std::sync::MutexGuard<'static, SegCache> {
+    cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Encode what the decoded tier pushed out and keep it in the encoded tier.
+fn demote((out, generation): (Vec<((u64, u64), Arc<FrameSeg>)>, u64)) {
+    if out.is_empty() {
+        return;
+    }
+    let enc: Vec<_> = out.into_iter().map(|(k, s)| (k, Arc::<[u8]>::from(s.to_bytes()))).collect();
+    let mut c = lock_cache();
+    if c.generation != generation {
+        return;
+    }
+    for (k, b) in enc {
+        c.put_cold(k, b);
+    }
 }
 
 /// A cached segmentation (chain key, scale).
 pub fn cached(key: u64, scale: f64) -> Option<Arc<FrameSeg>> {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).map.get(&(key, scale.to_bits())).cloned()
+    let k = (key, scale.to_bits());
+    let bytes = {
+        let c = lock_cache();
+        if let Some(s) = c.hot.get(&k) {
+            return Some(s.clone());
+        }
+        c.cold.get(&k)?.clone()
+    };
+    let seg = Arc::new(FrameSeg::from_bytes(&bytes)?);
+    let out = {
+        let mut c = lock_cache();
+        if let Some(b) = c.cold.remove(&k) {
+            c.cold_bytes -= b.len();
+            c.cold_order.retain(|o| *o != k);
+        }
+        (c.put_hot(k, seg.clone()), c.generation)
+    };
+    demote(out);
+    Some(seg)
 }
 
 pub fn store(key: u64, scale: f64, seg: Arc<FrameSeg>) {
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     let k = (key, scale.to_bits());
-    if c.map.contains_key(&k) {
-        return;
-    }
-    c.bytes += seg.matte.len() + seg.refine.len();
-    c.map.insert(k, seg);
-    c.order.push_back(k);
-    while c.bytes > CACHE_BYTES {
-        let Some(old) = c.order.pop_front() else { break };
-        if let Some(s) = c.map.remove(&old) {
-            c.bytes -= s.matte.len() + s.refine.len();
+    let out = {
+        let mut c = lock_cache();
+        if c.cold.contains_key(&k) {
+            return;
         }
-    }
+        (c.put_hot(k, seg), c.generation)
+    };
+    demote(out);
 }
 
 /// A second-level store for segmentations, keyed like the memory cache (chain key, scale): the
@@ -323,23 +451,14 @@ pub fn forget(keys: impl IntoIterator<Item = u64>) {
     let keys: std::collections::HashSet<u64> = keys.into_iter().flat_map(|k| [k, tracked_key(k)]).collect();
     trusts.retain(|k, _| !keys.contains(k));
     drop(trusts);
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    let gone: Vec<(u64, u64)> = c.map.keys().filter(|k| keys.contains(&k.0)).copied().collect();
-    for k in gone {
-        if let Some(s) = c.map.remove(&k) {
-            c.bytes -= s.matte.len() + s.refine.len();
-        }
-    }
-    c.order.retain(|k| !keys.contains(&k.0));
+    let mut c = lock_cache();
+    c.forget(|k| keys.contains(&k.0));
 }
 
 /// Drop every cached segmentation (Edit ▸ Purge).
 pub fn purge() {
     trust_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    c.map.clear();
-    c.order.clear();
-    c.bytes = 0;
+    lock_cache().clear();
 }
 
 /// The pixel size of the layer-space grid at `scale` (`round(size · scale)`, at least 1).
@@ -673,6 +792,14 @@ impl Chain {
                     };
                     if pimg.width != img.width || pimg.height != img.height {
                         return None;
+                    }
+                    // A held frame (Posterize Time, a freeze, a still) carries the matte unchanged.
+                    if strokes.is_empty() && (Arc::ptr_eq(&pimg, &img) || pimg.data == img.data) {
+                        let seg = p.clone();
+                        keep(g, &seg)?;
+                        cur = Some(seg);
+                        prev_img = Some(img);
+                        continue;
                     }
                     // A tracker is too slow to prompt on every frame (its pass is `track`); the classic flow carries the rest.
                     rb::propagate_with(&pimg, p, &img, &strokes, &self.opts, self.refine_radius, if self.has_tracker() { None } else { self.model.as_deref() })
@@ -1397,6 +1524,28 @@ fn frozen_frame_matte(fc: &FrozenCache, f: i64, w: usize, h: usize) -> Option<(V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_mattes_stay_in_memory_encoded_and_come_back_unchanged() {
+        let seg = |v: u8| {
+            let mut s = FrameSeg::empty(64, 32);
+            s.matte.iter_mut().enumerate().for_each(|(i, m)| *m = (i % 64 < 20 + v as usize) as u8);
+            Arc::new(s)
+        };
+        // Room for two decoded mattes.
+        let mut c = SegCache::with_limits(2 * 64 * 32 * 2, 1 << 20);
+        let mut out = vec![];
+        for v in 0..4u8 {
+            out.extend(c.put_hot((u64::from(v), 0), seg(v)));
+        }
+        assert!(c.hot_bytes <= c.limits.0 && c.hot.len() < 4, "the decoded tier stays in its budget");
+        for (k, s) in out {
+            c.put_cold(k, Arc::from(s.to_bytes()));
+        }
+        let back = FrameSeg::from_bytes(c.cold.get(&(0, 0)).expect("the oldest is kept encoded")).unwrap();
+        assert_eq!(back, *seg(0));
+        assert!(c.cold_bytes < 64 * 32 * 2, "encoded it is smaller than its planes");
+    }
     use crate::{EffectEnv, EffectHost, LayerPixels};
 
     /// A host serving a moving red disk over a blue/green background as the effect's input.

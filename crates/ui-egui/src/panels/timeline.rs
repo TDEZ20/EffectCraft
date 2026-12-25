@@ -7057,9 +7057,11 @@ fn layer_styles_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(
 fn effects_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut egui::Ui, &str, &str, serde_json::Value)) {
     let mut cats: Vec<(&str, Vec<&'static effectcraft_engine::effects::EffectSpec>)> = Vec::new();
     for e in effectcraft_engine::effects::all() {
-        match cats.iter_mut().find(|(c, _)| *c == e.category) {
-            Some((_, v)) => v.push(e),
-            None => cats.push((e.category, vec![e])),
+        for cat in effectcraft_engine::effects::listed_categories(e) {
+            match cats.iter_mut().find(|(c, _)| *c == cat) {
+                Some((_, v)) => v.push(e),
+                None => cats.push((cat, vec![e])),
+            }
         }
     }
     cats.sort_by_key(|(c, _)| c.to_ascii_lowercase());

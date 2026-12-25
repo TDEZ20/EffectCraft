@@ -174,6 +174,9 @@ pub struct RotoOut {
     saved: Mutex<Option<String>>,
 }
 
+/// How long background propagation waits after the last edit of an instance.
+const ROTO_SETTLE: std::time::Duration = std::time::Duration::from_millis(1200);
+
 pub type RotoShared = Shared<RotoProgress, RotoOut>;
 
 pub type RotoJob = Job<RotoProgress, RotoOut, RotoInfo>;
@@ -185,6 +188,8 @@ pub struct RotoInfo {
     started: Started,
     /// The job works on an Object Matte.
     pub object_matte: bool,
+    /// Stopped because an edit made it stale (a new propagation follows): it ends without a toast.
+    superseded: bool,
 }
 
 pub(crate) fn is_roto(g: &PropGroup) -> bool {
@@ -520,7 +525,6 @@ struct Work {
     services: Arc<dyn Services>,
     stored_paths: StoredPaths,
     expr: Option<Arc<dyn ExprHost>>,
-    cache: Arc<LayerCache>,
     disk_cache: Option<Arc<effectcraft_render::disk_cache::DiskCache>>,
     comp: ItemId,
     layer: LayerId,
@@ -533,6 +537,13 @@ struct Work {
     task: RotoTask,
     object_matte: bool,
 }
+
+/// The memory a pass keeps the layer's rendered pieces in (see `run_work`): about three 4K
+/// frames, enough for held frames (Posterize Time) to skip decoding again.
+const PASS_CACHE: usize = 448 << 20;
+
+/// The memory [`FrameSource`] keeps its frames in (two 4K frames).
+const FRAME_MEMORY: usize = 272 << 20;
 
 /// Renders the effect's input frames for a worker, keeping the last few. With a browser job
 /// worker's GPU (deferred readbacks), [`FrameSource::prefetch`] renders the frames a step
@@ -594,7 +605,11 @@ impl<'a> FrameSource<'a> {
     }
 
     fn keep(&mut self, f: i64, img: Arc<Image>) {
-        while self.order.len() >= 8 {
+        // At most 8 frames and about 384 MB of them (three 4K frames), but always the two a
+        // propagation step reads.
+        let bytes = (img.data.len() * std::mem::size_of::<effectcraft_raster::Px>()).max(1);
+        let most = (FRAME_MEMORY / bytes).clamp(2, 8);
+        while self.order.len() >= most {
             if let Some(old) = self.order.pop_front() {
                 self.memo.remove(&old);
             }
@@ -682,7 +697,11 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
         }
         LayerCache::default()
     });
-    let cache = fresh_frames.as_ref().unwrap_or(&w.cache);
+    // Full-size frames stored in the shared cache would push out what the viewer shows (4K:
+    // 126 MB each): the pass keeps its own few, enough for held frames (Posterize Time) not to
+    // be decoded again.
+    let passing = LayerCache::new(PASS_CACHE);
+    let cache = fresh_frames.as_ref().unwrap_or(&passing);
     let mut src =
         FrameSource::new(&w.project, w.footage.as_ref(), w.expr.as_deref(), cache, w.comp, comp, layer, w.effect_index, w.size).with_accel(accel.as_deref());
     let mut frozen = FrozenCache { key, media_fingerprint, ..Default::default() };
@@ -1015,7 +1034,6 @@ impl Session {
             services: self.services.clone(),
             stored_paths: self.stored_paths.clone(),
             expr: self.expr.clone(),
-            cache: self.layer_cache.clone(),
             disk_cache: self.disk_cache.clone(),
             comp,
             layer,
@@ -1037,7 +1055,7 @@ impl Session {
             })?;
             return Ok(n);
         }
-        let job = RotoJob::new(comp, layer, RotoInfo { effect, task, started, object_matte });
+        let job = RotoJob::new(comp, layer, RotoInfo { effect, task, started, object_matte, superseded: false });
         {
             // Known before the worker starts (the progress shows at once).
             let mut st = lock(&job.shared.state);
@@ -1077,6 +1095,10 @@ impl Session {
         let name = job_name(job.object_matte);
         if let Some(e) = &st.error {
             self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
+            self.bump();
+            return true;
+        }
+        if st.cancelled && job.superseded {
             self.bump();
             return true;
         }
@@ -1125,15 +1147,30 @@ impl Session {
         true
     }
 
+    /// Stop a running propagation whose instance was edited since it started: it is computing
+    /// frames from the old strokes, and the new strokes' pass waits for it.
+    fn supersede_stale_roto(&mut self) {
+        let Some(j) = self.roto_job.as_mut() else { return };
+        if j.task == RotoTask::Propagate && !j.is_finished() && self.roto_pending.contains(&(j.comp, j.layer, j.effect)) {
+            j.info.superseded = true;
+            j.cancel();
+        }
+    }
+
     /// Frontends call this every frame: finishes jobs and (with `auto`) propagates edited
     /// instances in the background.
     pub fn poll_roto(&mut self, auto: bool) -> bool {
         self.poll_models();
         self.poll_library();
+        if auto {
+            self.supersede_stale_roto();
+        }
         let changed = self.poll_roto_job();
-        // Edited instances stay pending while the model they will segment with is still loading.
+        // Edited instances stay pending while the model they will segment with is still loading,
+        // and while the user is still correcting strokes (each edit would restart the pass).
         let loading = self.roto_model_loading();
-        if auto && self.roto_job.is_none() && self.offloaded_roto().is_none() && self.state.roto.auto_propagate && !loading {
+        let settled = self.roto_edited_at.is_none_or(|t| t.elapsed() >= ROTO_SETTLE);
+        if auto && settled && self.roto_job.is_none() && self.offloaded_roto().is_none() && self.state.roto.auto_propagate && !loading {
             while let Some((c, l, e)) = self.roto_pending.first().copied() {
                 self.roto_pending.remove(0);
                 match self.start_roto(c, l, e, RotoTask::Propagate, Direction::Both, false) {

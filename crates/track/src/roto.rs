@@ -32,6 +32,7 @@
 //! on the way out to it ([`RotoData::chain_keys`]).
 
 pub mod bench;
+mod cap;
 pub mod gmm;
 pub mod matting;
 pub mod maxflow;
@@ -316,7 +317,7 @@ impl FrameSeg {
                 n += 1.0;
             }
         }
-        (n > 0.0).then(|| [sx / n, sy / n])
+        (n > 0.0).then_some([sx / n, sy / n])
     }
 
     /// A compact binary form (to ship a segmentation between engine instances, e.g. from a Web
@@ -1101,6 +1102,16 @@ pub const TRACKER_BG_POINTS: usize = 3;
 /// the wrong size is ignored.
 pub fn segment_tracked(img: &Image, strokes: &[&Stroke], prob: Vec<f32>, occluded: bool, opts: &SegOpts, refine_radius: f64) -> FrameSeg {
     let (w, h) = (img.width as usize, img.height as usize);
+    let k = cap::factor(w, h, opts);
+    if k > 1 && prob.len() == w * h {
+        let s = segment_tracked_full(&cap::image(img, k), strokes, cap::soft(&prob, w, h, k), occluded, &cap::opts(opts, k), refine_radius);
+        return cap::grow(s, w, h, strokes, opts);
+    }
+    segment_tracked_full(img, strokes, prob, occluded, opts, refine_radius)
+}
+
+fn segment_tracked_full(img: &Image, strokes: &[&Stroke], prob: Vec<f32>, occluded: bool, opts: &SegOpts, refine_radius: f64) -> FrameSeg {
+    let (w, h) = (img.width as usize, img.height as usize);
     if prob.len() != w * h || w == 0 || h == 0 {
         return segment(img, strokes, None, opts, refine_radius);
     }
@@ -1230,6 +1241,17 @@ fn add_prior_prompt(prompt: &mut Prompt, soft: &[f32], hard: &[u8], w: usize, h:
 /// prior) becomes a strong prior for the cut.
 pub fn segment_with(img: &Image, strokes: &[&Stroke], prior: Option<&Prior>, opts: &SegOpts, refine_radius: f64, model: Option<&dyn MaskModel>) -> FrameSeg {
     let (w, h) = (img.width as usize, img.height as usize);
+    let k = cap::factor(w, h, opts);
+    if k > 1 {
+        let small = cap::prior_of(prior, w, h, k);
+        let s = segment_with_full(&cap::image(img, k), strokes, small.as_ref(), &cap::opts(opts, k), refine_radius, model);
+        return cap::grow(s, w, h, strokes, opts);
+    }
+    segment_with_full(img, strokes, prior, opts, refine_radius, model)
+}
+
+fn segment_with_full(img: &Image, strokes: &[&Stroke], prior: Option<&Prior>, opts: &SegOpts, refine_radius: f64, model: Option<&dyn MaskModel>) -> FrameSeg {
+    let (w, h) = (img.width as usize, img.height as usize);
     let Some(m) = model.filter(|_| w > 0 && h > 0) else { return segment(img, strokes, prior, opts, refine_radius) };
     let hard = resolve(strokes, StrokeKind::Fg, StrokeKind::Bg, opts.scale, w, h);
     let mut prompt = stroke_prompt(strokes, &hard, opts.scale, w, h);
@@ -1253,6 +1275,25 @@ pub fn segment_with(img: &Image, strokes: &[&Stroke], prior: Option<&Prior>, opt
 /// re-segments the frame; when it disagrees with the flow (IoU under 0.5) the classical result
 /// stands.
 pub fn propagate_with(
+    prev_img: &Image,
+    prev: &FrameSeg,
+    next_img: &Image,
+    strokes: &[&Stroke],
+    opts: &SegOpts,
+    refine_radius: f64,
+    model: Option<&dyn MaskModel>,
+) -> FrameSeg {
+    let (w, h) = (next_img.width as usize, next_img.height as usize);
+    let k = cap::factor(w, h, opts);
+    if k > 1 && prev.w == w && prev.h == h && prev_img.width == next_img.width && prev_img.height == next_img.height {
+        let o = cap::opts(opts, k);
+        let s = propagate_with_full(&cap::image(prev_img, k), &cap::seg(prev, k), &cap::image(next_img, k), strokes, &o, refine_radius, model);
+        return cap::grow(s, w, h, strokes, opts);
+    }
+    propagate_with_full(prev_img, prev, next_img, strokes, opts, refine_radius, model)
+}
+
+fn propagate_with_full(
     prev_img: &Image,
     prev: &FrameSeg,
     next_img: &Image,

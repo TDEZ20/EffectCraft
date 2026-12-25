@@ -58,7 +58,11 @@ fn apply_settings(c: &mut Comp, p: &Value, start: Option<Tick>) -> Result<()> {
         _ => {}
     }
     if let Some(r) = rate_p(p) {
+        let changed = c.frame_rate != r;
         c.frame_rate = r;
+        if changed {
+            snap_keys_to_frames(c);
+        }
     }
     if let Some(d) = f_p(p, "duration") {
         let old = c.duration;
@@ -320,4 +324,34 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("comp.addMarker", "Add Marker", [], ["Cmd+Alt+M", "Num*"], "{time?, comment?}", has_comp, add_marker),
         cmd!("comp.deleteAllMarkers", "Delete All Markers", [], None, "{comp?}", has_comp_markers, delete_all_markers),
     ]
+}
+
+/// A new frame rate moves every keyframe of the comp's layers to its nearest frame, so the
+/// playhead lands on each one: a key left between frames got a second key right next to it
+/// when keyed at the playhead. Keys that land on one frame merge, keeping the one nearest it.
+fn snap_keys_to_frames(c: &mut effectcraft_project::Comp) {
+    let fr = c.frame_rate;
+    for l in c.layers.iter_mut() {
+        let mut props = std::mem::replace(&mut l.props, effectcraft_project::PropGroup::new(Default::default(), "", ""));
+        let layer: &effectcraft_project::Layer = l;
+        props.walk_mut(&mut |pr| {
+            let mut out: Vec<(effectcraft_keyframe::Keyframe, i64)> = Vec::with_capacity(pr.keys.len());
+            for mut k in pr.keys.drain(..) {
+                let t = layer.layer_time(fr.snap_nearest(layer.comp_time(k.time)));
+                let off = (k.time.0 - t.0).saturating_abs();
+                k.time = t;
+                match out.last_mut() {
+                    Some((prev, prev_off)) if prev.time == t => {
+                        if off < *prev_off {
+                            *prev = k;
+                            *prev_off = off;
+                        }
+                    }
+                    _ => out.push((k, off)),
+                }
+            }
+            pr.keys = out.into_iter().map(|(k, _)| k).collect();
+        });
+        l.props = props;
+    }
 }
