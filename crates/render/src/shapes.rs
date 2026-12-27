@@ -810,11 +810,15 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, cli
 #[cfg(test)]
 mod tests;
 
-/// The painted regions of a shape layer for Advanced 3D extrusion, bottom paint first: fills
-/// (gradient fills: the colour half way along) and strokes, each stroke turned into the region
-/// it covers (outline of the stroke with its width, joins, caps and dashes, overlaps resolved),
-/// with the colours of their extrusion's surfaces.
-pub fn extrusion_outlines(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Vec<(Vec<BezPath>, [f32; 4], SurfaceColors)> {
+/// One painted region of a shape layer for Advanced 3D extrusion: its outline, its colour, the
+/// colours of its extrusion's surfaces and, for a gradient paint, the gradient drawn over the
+/// region's bounds (layer space; the colour is then white at the paint's opacity).
+pub type ExtrusionOutline = (Vec<BezPath>, [f32; 4], SurfaceColors, Option<Buf>);
+
+/// The painted regions of a shape layer for Advanced 3D extrusion, bottom paint first: fills and
+/// strokes, each stroke turned into the region it covers (outline of the stroke with its width,
+/// joins, caps and dashes, overlaps resolved).
+pub fn extrusion_outlines(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Vec<ExtrusionOutline> {
     let mut arena = Vec::new();
     let (draws, _) = collect(ctx, layer, contents, &mut arena);
     draws
@@ -828,13 +832,34 @@ pub fn extrusion_outlines(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) ->
             }
             let (c, region) = match &d.paint {
                 Paint::Fill { color, .. } => (*color, paths),
-                Paint::Gradient { g, stroke: None, .. } => (g.sample(0.5), paths),
+                Paint::Gradient { stroke: None, .. } => ([1.0; 4], paths),
                 Paint::Stroke { color, style } => (*color, vec![stroke_region(&paths, style)?]),
-                Paint::Gradient { g, stroke: Some(style), .. } => (g.sample(0.5), vec![stroke_region(&paths, style)?]),
+                Paint::Gradient { stroke: Some(style), .. } => ([1.0; 4], vec![stroke_region(&paths, style)?]),
             };
-            Some((region, [c[0], c[1], c[2], c[3] * d.opacity], d.surfaces))
+            let skin = gradient_skin(d, &region);
+            Some((region, [c[0], c[1], c[2], c[3] * d.opacity], d.surfaces, skin))
         })
         .collect()
+}
+
+/// A gradient paint drawn over the bounds of `region` (layer space, premultiplied, at most 256
+/// pixels a side), for wrapping onto its extrusion. `None` for a solid paint.
+fn gradient_skin(d: &Draw, region: &[BezPath]) -> Option<Buf> {
+    const SIDE: f64 = 256.0;
+    let Paint::Gradient { g, radial, start, end, highlight, .. } = &d.paint else { return None };
+    let b = effectcraft_path::bounds(region)?;
+    let scale = SIDE / b.width().max(b.height()).max(1e-6);
+    let (w, h) = (((b.width() * scale).ceil() as u32).clamp(2, 256), ((b.height() * scale).ceil() as u32).clamp(2, 256));
+    let ramp = GradientRamp::new(*radial, *start, *end, *highlight);
+    let inv = d.xf.inverse().unwrap_or(Mat3::IDENTITY);
+    let mut img = Image::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i as u32 % w) as f64 + 0.5, (i as u32 / w) as f64 + 0.5);
+        let at = inv.apply(vec2(b.x0 + x / scale, b.y0 + y / scale));
+        let c = g.sample(ramp.t(at.x, at.y));
+        *px = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
+    }
+    Some(Buf { img, offset: [-b.x0 * scale, -b.y0 * scale], scale })
 }
 
 /// The filled region a stroke covers: its outline with self-overlaps resolved (non-zero).

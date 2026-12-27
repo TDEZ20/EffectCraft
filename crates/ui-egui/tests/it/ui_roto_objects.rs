@@ -82,12 +82,15 @@ fn the_boundary_view_outlines_each_object_and_show_object_picks_one() {
     h.state_mut().session.execute("layer.select", json!({"layers": [id]})).unwrap();
     let ctx = h.ctx.clone();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id})).unwrap();
-    h.run_steps(4);
+    settle(&mut h);
     assert_eq!(h.state().ui.focused, PanelKind::Layer);
     let both = h.render().expect("the panel renders");
     if let Some(path) = std::env::var_os("ROTO_OBJECTS_SNAPSHOT") {
         both.save(path).unwrap();
     }
+    // the corner badge says the whole span has been analyzed
+    let badge = h.state().auto.find("layerPanel.roto.status").map(|e| e.label.clone()).unwrap_or_default();
+    assert!(badge.contains("Analyzed frames"), "the badge reports the finished analysis: {badge:?}");
     // the bar offers to remove the current object's strokes, and says how many it has
     assert!(h.state().auto.find("layerPanel.roto.clearObject").is_some(), "the remove button is on screen");
     assert!(h.state().auto.find("layerPanel.roto.object").is_some_and(|e| e.label.contains("(1)")), "the object's stroke count is on the button");
@@ -96,8 +99,21 @@ fn the_boundary_view_outlines_each_object_and_show_object_picks_one() {
 
     // Show Object 2 (object id 1): only its outline remains
     h.state_mut().session.execute("prop.set", json!({"layer": id, "path": "effects/#1/rotoBrushMatte/object", "value": 2})).unwrap();
-    h.run_steps(4);
+    settle(&mut h);
     let one = h.render().expect("the panel renders");
     let (a, b) = (count(&one, pink), count(&one, cyan));
     assert!(a < 10 && b > 50, "only object 1 is shown: {a} pink, {b} cyan pixels");
+}
+
+/// Steps the app until the Layer panel's matte overlay, worked out on a worker, is on screen.
+fn settle(h: &mut Harness<'_, EffectcraftApp>) {
+    h.run_steps(4);
+    for _ in 0..400 {
+        if !effectcraft_ui_egui::panels::roto_tool::overlay_busy(&h.ctx) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
 }

@@ -695,10 +695,10 @@ fn build_cached_list(key: ListCacheKey, reg: &[&effectcraft_engine::effects::Eff
         alphabetical = all.into_iter().map(|(i, _)| i).collect();
     } else {
         let mut cats: Vec<&'static str> = effectcraft_engine::effects::categories();
-        cats.retain(|c| reg.iter().any(|e| e.category == *c));
+        cats.retain(|c| reg.iter().any(|e| listed(e, c)));
         for cat in cats {
             let mut items: Vec<(usize, String)> =
-                reg.iter().enumerate().filter(|(_, e)| e.category == cat && keep(e)).map(|(i, e)| (i, e.name.to_lowercase())).collect();
+                reg.iter().enumerate().filter(|(_, e)| listed(e, cat) && keep(e)).map(|(i, e)| (i, e.name.to_lowercase())).collect();
             if items.is_empty() {
                 continue;
             }
@@ -710,6 +710,16 @@ fn build_cached_list(key: ListCacheKey, reg: &[&effectcraft_engine::effects::Eff
     }
 
     CachedList { key, favs, recent, text_presets, builtin_categories, user_files, alphabetical, categories }
+}
+
+/// Whether the effect belongs in the `cat` folder (its own category, or Ty's Presets).
+fn listed(e: &effectcraft_engine::effects::EffectSpec, cat: &str) -> bool {
+    effectcraft_engine::effects::listed_categories(e).contains(&cat)
+}
+
+/// An effect listed in two folders needs a second widget id in the second one.
+fn item_prefix(cat: &str) -> &'static str {
+    if cat == effectcraft_engine::effects::TYS_PRESETS { "effects.tysItem" } else { "effects.item" }
 }
 
 /// Return the cached filtered/sorted list when inputs are unchanged, rebuilding only on change.
@@ -875,8 +885,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             if !folder_row(app, ui, &lp, list, &mut y, &mut nav, cat, &crate::i18n::effects::category(cat), 1, 0.0, searching, None) {
                 continue;
             }
+            let prefix = item_prefix(cat);
             for &idx in items {
-                effect_row(app, ui, &lp, list, &mut y, &mut nav, reg[idx], 2, 0.0, &query, "effects.item", &mut apply);
+                effect_row(app, ui, &lp, list, &mut y, &mut nav, reg[idx], 2, 0.0, &query, prefix, &mut apply);
             }
         }
     }
@@ -1102,7 +1113,9 @@ mod tests {
         let alpha = cached_list(&ctx, ListCacheKey { alphabetical: true, ..base.clone() }, &reg, &[]);
         assert!(!Arc::ptr_eq(&first, &alpha));
         assert!(alpha.categories.is_empty());
-        assert_eq!(alpha.alphabetical.len(), all_rows.len());
+        // (by category, Ty's Presets lists its effects a second time; the flat list has each once)
+        let distinct: std::collections::BTreeSet<usize> = all_rows.iter().copied().collect();
+        assert_eq!(alpha.alphabetical.len(), distinct.len());
 
         // Favourites and recents: the rows name the effect.
         let id = reg[0].id.to_string();

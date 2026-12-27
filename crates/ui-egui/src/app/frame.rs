@@ -567,6 +567,7 @@ impl EffectcraftApp {
         // Geometry of a completed pass (a discarded pass is laid out again; only the final one
         // describes the surface the next capture will see). Window position is irrelevant.
         if !ctx.will_discard() {
+            panels::footage_panel::upkeep(self);
             let rect = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let changed = self.draw_geom.is_none_or(|g| g.rect.size() != rect.size() || g.ppp != ppp);

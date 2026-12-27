@@ -322,6 +322,15 @@ fn views_switch_and_override_camera() {
     assert_eq!(s.revision, rev);
     s.execute("view.reset3DView", json!({})).unwrap();
     assert!((s.view_camera(cid).unwrap().eye - before).length() < 1e-9);
+    // Orbit in an extra pane of a 2-view layout: moves that pane's view, not the main one's.
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "custom2"})).unwrap();
+    let main_eye = s.view_camera(cid).unwrap().eye;
+    let pane_eye = |s: &Session| s.state.views3d[&cid].cam(View3D::Custom2, 640.0, 360.0).eye;
+    let pane_before = pane_eye(&s);
+    s.execute("camera.orbit", json!({"yaw": 20, "pane": 1})).unwrap();
+    let (a, b) = (pane_eye(&s), pane_before);
+    assert!(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt() > 1.0, "the pane's view moved");
+    assert!((s.view_camera(cid).unwrap().eye - main_eye).length() < 1e-9, "the main view stayed");
     s.execute("view.3d.activeCamera", json!({})).unwrap();
     assert!(s.view_camera(cid).is_none());
     let q = s.execute("view.get3D", json!({})).unwrap();

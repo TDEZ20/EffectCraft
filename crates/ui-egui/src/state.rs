@@ -672,6 +672,69 @@ impl Default for EffectsView {
     }
 }
 
+/// Ty's Tools panel settings: which one-click buttons show, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickToolsState {
+    /// Button keys (see `panels::quick_tools`), in display order.
+    pub buttons: Vec<String>,
+    /// Edit mode (choosing buttons) is open.
+    #[serde(skip)]
+    pub editing: bool,
+    /// How many of the buttons added after the first release this list has been offered (see
+    /// `panels::quick_tools::ADDED`), so a saved list gains each new default button once. A list
+    /// saved before this field existed has been offered none.
+    #[serde(default)]
+    pub added_seen: usize,
+}
+
+impl Default for QuickToolsState {
+    fn default() -> Self {
+        QuickToolsState { buttons: crate::panels::quick_tools::default_buttons(), editing: false, added_seen: crate::panels::quick_tools::ADDED.len() }
+    }
+}
+
+/// A curve saved in the Ty's Curves panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedEaseCurve {
+    pub name: String,
+    pub curve: [f64; 4],
+}
+
+/// Ty's Curves panel settings: the curve being edited, where it applies and the saved curves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EaseCurvesState {
+    /// `[x1, y1, x2, y2]`, as in CSS `cubic-bezier()`.
+    pub curve: [f64; 4],
+    /// `both`, `in` or `out`.
+    pub which: String,
+    /// Apply each change to the selected keys as it is made.
+    pub live: bool,
+    pub saved: Vec<SavedEaseCurve>,
+    /// Name field for Save.
+    pub new_name: String,
+    /// The cubic-bezier text field while it is being edited.
+    #[serde(skip)]
+    pub text: String,
+    #[serde(skip)]
+    pub editing: bool,
+}
+
+impl Default for EaseCurvesState {
+    fn default() -> Self {
+        EaseCurvesState {
+            curve: [0.333, 0.0, 0.667, 1.0],
+            which: "both".into(),
+            live: false,
+            saved: vec![],
+            new_name: String::new(),
+            text: String::new(),
+            editing: false,
+        }
+    }
+}
+
 /// Wiggler, Smoother and Motion Sketch panel settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -904,6 +967,12 @@ pub struct UiState {
     /// Wiggler / Smoother / Motion Sketch settings.
     #[serde(default)]
     pub anim_tools: AnimToolsState,
+    /// Ty's Curves panel settings.
+    #[serde(default)]
+    pub ease_curves: EaseCurvesState,
+    /// Ty's Tools panel settings.
+    #[serde(default)]
+    pub quick_tools: QuickToolsState,
     /// Composition Mini-Flowchart popup position (open when set).
     #[serde(default)]
     pub mini_flowchart: Option<[f32; 2]>,
@@ -975,6 +1044,8 @@ impl Default for UiState {
             layer_zoom: None,
             layer_pan: [0.0, 0.0],
             anim_tools: AnimToolsState::default(),
+            ease_curves: EaseCurvesState::default(),
+            quick_tools: QuickToolsState::default(),
             mini_flowchart: None,
             mini_flow: Default::default(),
             flowchart: Default::default(),

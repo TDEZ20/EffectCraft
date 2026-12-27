@@ -32,6 +32,10 @@ pub enum PanelKind {
     Wiggler,
     Smoother,
     MotionSketch,
+    /// Window ▸ Ty's Curves (our own panel).
+    EaseCurves,
+    /// Window ▸ Ty's Tools (our own panel).
+    QuickTools,
     Paint,
     Brushes,
     RenderQueue,
@@ -58,7 +62,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 34] = [
+    pub const ALL: [PanelKind; 36] = [
         PanelKind::Project,
         PanelKind::EffectControls,
         PanelKind::Composition,
@@ -76,6 +80,8 @@ impl PanelKind {
         PanelKind::Wiggler,
         PanelKind::Smoother,
         PanelKind::MotionSketch,
+        PanelKind::EaseCurves,
+        PanelKind::QuickTools,
         PanelKind::Paint,
         PanelKind::Brushes,
         PanelKind::RenderQueue,
@@ -113,6 +119,8 @@ impl PanelKind {
             PanelKind::Wiggler => "Wiggler",
             PanelKind::Smoother => "Smoother",
             PanelKind::MotionSketch => "Motion Sketch",
+            PanelKind::EaseCurves => "Ty's Curves",
+            PanelKind::QuickTools => "Ty's Tools",
             PanelKind::Paint => "Paint",
             PanelKind::Brushes => "Brushes",
             PanelKind::RenderQueue => "Render Queue",
@@ -364,6 +372,8 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                             Wiggler,
                             Smoother,
                             MotionSketch,
+                            EaseCurves,
+                            QuickTools,
                             Paint,
                             Brushes,
                             Markers,

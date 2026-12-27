@@ -955,6 +955,30 @@ fn text_and_layer_values_reject_tagged_values_of_another_kind() {
 }
 
 #[test]
+fn ease_curve_round_trips_through_speed_and_influence() {
+    let mut keys = vec![Keyframe::new(s(0.0), Value::Scalar(10.0)), Keyframe::new(s(2.0), Value::Scalar(110.0))];
+    let curve = [0.7, -0.4, 0.2, 1.3];
+    assert!(apply_curve_to_segment(&mut keys, 0, false, curve, true, true));
+    let back = segment_curve(&keys, 0, false).expect("a curve");
+    for (a, b) in curve.iter().zip(back) {
+        assert!((a - b).abs() < 1e-9, "{curve:?} read back as {back:?}");
+    }
+    // An ease-in curve lags behind linear motion at the middle of the segment.
+    apply_curve_to_segment(&mut keys, 0, false, [0.6, 0.0, 1.0, 1.0], true, true);
+    let Some(Value::Scalar(mid)) = evaluate(&keys, s(1.0), false) else { panic!() };
+    assert!(mid < 60.0, "eased in, the middle value {mid} should trail the linear 60");
+}
+
+#[test]
+fn ease_curve_text_parses() {
+    assert_eq!(parse_curve("cubic-bezier(0.25, 0.1, 0.25, 1)"), Some([0.25, 0.1, 0.25, 1.0]));
+    assert_eq!(parse_curve(".42 0 .58 1"), Some([0.42, 0.0, 0.58, 1.0]));
+    assert_eq!(parse_curve("not a curve"), None);
+    let c = [0.34, 1.56, 0.64, 1.0];
+    assert_eq!(parse_curve(&format_curve(c)), Some(c));
+}
+
+#[test]
 fn path_lerp_uses_destination_closure_at_endpoint() {
     let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
     let open = Value::Path(ShapePath::polygon(&points, false));

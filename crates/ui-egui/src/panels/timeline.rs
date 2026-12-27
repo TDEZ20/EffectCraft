@@ -5342,6 +5342,17 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
             }
         }
     }
+    // A value being scrubbed keeps the place it had when the drag began: its text grows and shrinks
+    // as it changes, and moving it past a control under the pointer would make it jump there and
+    // back. Released, it takes the place its width needs.
+    let place_id = egui::Id::unique(("tl-value-place", *uid));
+    let scrubbed = (0..4).any(|d| ui.ctx().is_being_dragged(value_id(*uid, d)));
+    match ui.ctx().data(|d| d.get_temp::<f32>(place_id)) {
+        Some(shift) if scrubbed => vx = start_x + shift,
+        _ => ui.ctx().data_mut(|d| {
+            d.insert_temp(place_id, vx - start_x);
+        }),
+    }
     let mut room = 0.0;
     if let Some(width) = width
         && vx > start_x
@@ -7057,9 +7068,11 @@ fn layer_styles_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(
 fn effects_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut egui::Ui, &str, &str, serde_json::Value)) {
     let mut cats: Vec<(&str, Vec<&'static effectcraft_engine::effects::EffectSpec>)> = Vec::new();
     for e in effectcraft_engine::effects::all() {
-        match cats.iter_mut().find(|(c, _)| *c == e.category) {
-            Some((_, v)) => v.push(e),
-            None => cats.push((e.category, vec![e])),
+        for cat in effectcraft_engine::effects::listed_categories(e) {
+            match cats.iter_mut().find(|(c, _)| *c == cat) {
+                Some((_, v)) => v.push(e),
+                None => cats.push((cat, vec![e])),
+            }
         }
     }
     cats.sort_by_key(|(c, _)| c.to_ascii_lowercase());

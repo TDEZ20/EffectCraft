@@ -596,6 +596,10 @@ pub struct PlacedGlyph {
     /// Where the pivot sits in the unanimated layout (layer space): `m · (p − rest)` carries a
     /// point of the static layout to where the animation puts this character.
     pub rest: [f64; 2],
+    /// How far (layer space, before the character's own animation) the pivot moves for 100% of
+    /// More Options ▸ Grouping Alignment, on each axis: the character's or group's width, and
+    /// the font size.
+    pub align_span: [f64; 2],
 }
 
 fn flatten(m: &Mat4) -> Mat3 {
@@ -1056,9 +1060,11 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
         let size = st.size;
         // The slot the pivot sits in: the advance, with the closing gap of a loop's last character.
         let adv = advance(gi) + gaps.fit(gi);
-        let pivot = match extents.get(&group_key(g)) {
-            Some(e) if grouping != 0 => [(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size],
-            _ => [o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size],
+        let (pivot, align_span) = match extents.get(&group_key(g)) {
+            Some(e) if grouping != 0 => {
+                ([(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size], [e[2] - e[0], size])
+            }
+            _ => ([o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size], [adv, size]),
         };
         // Rx · Ry · Rz (Z turns first): the order After Effects gives a 3D layer's X / Y / Z
         // Rotation too. #1876 moves layers to it with a helper, `Mat4::rotation_xyz`; once both
@@ -1121,6 +1127,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             apply_fill: st.apply_fill,
             char_index: g.char_index,
             rest,
+            align_span,
         });
     }
     let fallback = empty_text_frame(&lay, on_path.as_ref(), align);

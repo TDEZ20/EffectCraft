@@ -84,6 +84,7 @@ impl Session {
             if !self.roto_pending.contains(&r) {
                 self.roto_pending.push(r);
             }
+            self.roto_edited_at = Some(web_time::Instant::now());
         }
         // Nothing changed (a value set to what it already was): no undo step, not modified.
         if p.same_content(&before) {

@@ -193,6 +193,8 @@ pub struct Session {
     pub models_dir: Option<std::path::PathBuf>,
     /// Roto Brush instances edited since their last propagation: (comp, layer, effect uid).
     pub roto_pending: Vec<(ItemId, LayerId, Uid)>,
+    /// When a Roto Brush instance was last edited: background propagation waits until the edits pause.
+    pub roto_edited_at: Option<web_time::Instant>,
     pub events: Vec<Event>,
     /// Stepped each time Edit ▸ Copy or Cut replaces the clipboard, also when Cut then refuses to
     /// remove anything, so a frontend knows to replace the system clipboard.
@@ -494,6 +496,7 @@ impl Default for Session {
             models: Default::default(),
             models_dir: None,
             roto_pending: vec![],
+            roto_edited_at: None,
             events: vec![],
             copies: 0,
             journal: vec![],

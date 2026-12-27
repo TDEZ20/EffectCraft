@@ -713,7 +713,9 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let (w, h) = (comp.width as f64, comp.height as f64);
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
+    // `pane` 1 to 3: the extra view of a 2- or 4-view layout the tool is used in; else the main view.
+    let pane = p.get("pane").and_then(Value::as_u64).filter(|n| (1..=3).contains(n)).map(|n| n as usize - 1);
+    let cur = s.state.views3d.get(&cid).map(|v| pane.map_or(v.current, |i| v.pane(i))).unwrap_or_default();
     let mode = ToolMode::parse(p, op, cmd)?;
     let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
     // One step of the tool; a step that would leave a non-finite camera is dropped.
@@ -1111,7 +1113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Orbit Camera",
             [],
             None,
-            "{yaw|dx deg, pitch|dy deg, mode?: aroundCursor|aroundScene|aroundCameraPoi (default; alias aroundCameraTarget), cursor? [x,y] comp px, point? [x,y,z] pivot, layer?, merge?} — current 3D view (camera layer in Active Camera); returns `pivot`, the world point used (null when the tool works about the point of interest)",
+            "{yaw|dx deg, pitch|dy deg, mode?: aroundCursor|aroundScene|aroundCameraPoi (default; alias aroundCameraTarget), cursor? [x,y] comp px, point? [x,y,z] pivot, layer?, merge?, pane? 1-3 (an extra view of the layout; default the main view)} — current 3D view (camera layer in Active Camera); returns `pivot`, the world point used (null when the tool works about the point of interest)",
             has_comp,
             orbit
         ),
@@ -1120,7 +1122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pan Camera",
             [],
             None,
-            "{dx, dy (comp px), mode?: underCursor|cameraPoi (default; alias toCameraTarget), cursor? [x,y], point? [x,y,z], layer?, merge?} — returns `pivot` (null: the point of interest)",
+            "{dx, dy (comp px), mode?: underCursor|cameraPoi (default; alias toCameraTarget), cursor? [x,y], point? [x,y,z], layer?, merge?, pane? 1-3 (an extra view of the layout; default the main view)} — returns `pivot` (null: the point of interest)",
             has_comp,
             pan
         ),
@@ -1129,7 +1131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dolly Camera",
             [],
             None,
-            "{amount (px, + = forward), mode?: towardsCursor|toCursor|toCameraPoi (alias toCameraTarget; default: along the view axis), cursor? [x,y], point? [x,y,z], layer?, merge?} — returns `pivot` (null: the point of interest or, without mode, the view axis)",
+            "{amount (px, + = forward), mode?: towardsCursor|toCursor|toCameraPoi (alias toCameraTarget; default: along the view axis), cursor? [x,y], point? [x,y,z], layer?, merge?, pane? 1-3 (an extra view of the layout; default the main view)} — returns `pivot` (null: the point of interest or, without mode, the view axis)",
             has_comp,
             dolly
         ),
