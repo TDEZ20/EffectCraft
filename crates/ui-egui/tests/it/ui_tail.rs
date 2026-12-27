@@ -1324,3 +1324,51 @@ fn typed_layer_style_slider_values_are_one_undo_step_each() {
     }
     assert_eq!(h.state().session.history.undo.len(), before + 2, "one undo step for each typed value");
 }
+
+/// A value scrubbed until its text no longer fits before the property pick whip keeps its place
+/// under the pointer while the button is down, and moves past the whip only once released.
+#[test]
+fn a_value_being_scrubbed_does_not_jump_past_the_pick_whip() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let layer = &h.state().session.active_comp().unwrap().layers[0];
+    let (lid, position) = (layer.id.0, layer.props.prop("transform/position").unwrap().uid);
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    for (column, visible) in [("in", true), ("comment", false), ("modes", false), ("switches", false), ("parent", true)] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": visible})).unwrap();
+    }
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": "in", "before": "parent"})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.columnWidth", json!({"column": "in", "width": 220.0})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    h.run_steps(4);
+    let x_id = format!("timeline.prop.{position}.value.0");
+    let whip = rect(&h, &format!("timeline.prop.{position}.propertyPickWhip"));
+    let start = rect(&h, &x_id);
+    assert!(start.max.x <= whip.min.x, "the short value starts before the whip");
+
+    // Press on X and start scrubbing; while the button is down the value grows too wide to fit.
+    let at = start.center();
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=6 {
+        h.input_mut().events.push(Event::PointerMoved(at + vec2(i as f32 * 2.0, 0.0)));
+        h.step();
+    }
+    h.state_mut()
+        .session
+        .execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [-100000000.0, -100000000.0, -100000000.0]}))
+        .unwrap();
+    for i in 7..=10 {
+        h.input_mut().events.push(Event::PointerMoved(at + vec2(i as f32 * 2.0, 0.0)));
+        h.step();
+        let held = rect(&h, &x_id);
+        assert!((held.min.x - start.min.x).abs() < 0.5, "while scrubbed the value stays put: {held:?} vs {start:?}");
+    }
+    let end = at + vec2(20.0, 0.0);
+    h.input_mut().events.push(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+    let whip = rect(&h, &format!("timeline.prop.{position}.propertyPickWhip"));
+    assert!(rect(&h, &x_id).min.x >= whip.max.x, "released, the wide value clears the whip");
+}
